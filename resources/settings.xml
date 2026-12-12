@@ -13,11 +13,6 @@
                     <default>false</default>
                     <control type="toggle"/>
                 </setting>
-                <setting id="scan_update_NFO_files" type="boolean" label="40105" help="">
-                    <level>0</level>
-                    <default>false</default>
-                    <control type="toggle"/>
-                </setting>
             </group>
         </category>
         <category id="rom_scraping" label="40011">
@@ -68,6 +63,11 @@
                         </options>
                     </constraints>
                     <control type="spinner" format="string"/>
+                </setting>
+                <setting id="scan_update_NFO_files" type="boolean" label="40105" help="">
+                    <level>0</level>
+                    <default>false</default>
+                    <control type="toggle"/>
                 </setting>
             </group>
         </category>

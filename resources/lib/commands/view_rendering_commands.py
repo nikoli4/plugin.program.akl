@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 #
 # Advanced Kodi Launcher: Commands (Precompiling the view data)
 #
@@ -38,6 +38,10 @@ from resources.lib.repositories import SourcesRepository, ViewRepository
 
 from resources.lib.domain import ROM, ROMCollection, Category, Source
 from resources.lib.domain import VirtualCollectionFactory, VirtualCategoryFactory
+
+
+# AKL Revival virtual collections (without changing script.module.akl)
+AKL_REVIVAL_VCOLLECTIONS = tuple(constants.VCOLLECTIONS) + ('unassigned_roms',)
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +139,7 @@ def cmd_render_virtual_views(args):
         _render_category_view(root_vcategory, categories_repository, romcollections_repository,
                               roms_repository, views_repository, True, force_rendering=True)
 
-        for vcollection_id in constants.VCOLLECTIONS:
+        for vcollection_id in AKL_REVIVAL_VCOLLECTIONS:
             vcollection = VirtualCollectionFactory.create(vcollection_id)
             logger.debug(f'Processing virtual collection "{vcollection.get_name()}"')
             collection_view_data = _render_romcollection_view(vcollection, roms_repository)
@@ -165,6 +169,11 @@ def cmd_render_vcategories(args):
         
         # cleanup first
         views_repository.cleanup_all_virtual_category_views()
+
+        root_vcategory = VirtualCategoryFactory.create(constants.VCATEGORY_ROOT_ID)
+        logger.debug('Processing root virtual category')
+        _render_category_view(root_vcategory, categories_repository, romcollections_repository,
+                              roms_repository, views_repository, True, force_rendering=True)
         
         for vcategory_id in constants.VCATEGORIES:
             vcategory = VirtualCategoryFactory.create(vcategory_id)
@@ -247,6 +256,13 @@ def cmd_render_romcollection_view_data(args):
         views_repository = ViewRepository(globals.g_PATHS)
              
         romcollection = romcollections_repository.find_romcollection(romcollection_id)
+        if romcollection is None:
+            logger.warning(
+                'RENDER_ROMCOLLECTION_VIEW: Skipping missing collection %s',
+                romcollection_id
+            )
+            return
+
         collection_view_data = _render_romcollection_view(romcollection, roms_repository)
         views_repository.store_view(romcollection.get_id(), romcollection.get_type(), collection_view_data)
     
@@ -254,6 +270,28 @@ def cmd_render_romcollection_view_data(args):
         kodi.notify(kodi.translate(40966))
     if not args.get('skip_refresh', False):
         kodi.refresh_container()
+
+
+@AppMediator.register('RENDER_UNASSIGNED_ROMS_VIEW')
+def cmd_render_unassigned_roms_view(args):
+    """Refresh only the AKL Revival Unassigned ROMs collection."""
+    uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
+
+    with uow:
+        roms_repository = ROMsRepository(uow)
+        views_repository = ViewRepository(globals.g_PATHS)
+
+        vcollection = VirtualCollectionFactory.create('unassigned_roms')
+        collection_view_data = _render_romcollection_view(
+            vcollection, roms_repository
+        )
+        views_repository.store_view(
+            vcollection.get_id(),
+            vcollection.get_type(),
+            collection_view_data
+        )
+
+    kodi.refresh_container()
 
 
 @AppMediator.register(RENDER_SOURCES_VIEW)
@@ -376,7 +414,7 @@ def cmd_render_rom_views(args):
             collection_view_data = _render_romcollection_view(romcollection, roms_repository)
             views_repository.store_view(romcollection.get_id(), romcollection.get_type(), collection_view_data)
     
-        for vcollection_id in constants.VCOLLECTIONS:
+        for vcollection_id in AKL_REVIVAL_VCOLLECTIONS:
             vcollection = VirtualCollectionFactory.create(vcollection_id)
             collection_view_data = _render_romcollection_view(vcollection, roms_repository)
             views_repository.store_view(vcollection.get_id(), vcollection.get_type(), collection_view_data)
@@ -392,6 +430,400 @@ def cmd_render_rom_views(args):
         kodi.notify(kodi.translate(40964))
     kodi.refresh_container()
     
+
+@AppMediator.register('RENDER_BULK_ROM_VIEWS')
+def cmd_render_bulk_rom_views(args):
+    """Regenerate affected views once after committed bulk scraping."""
+
+    rom_ids = args.get('rom_ids', [])
+
+    if (
+        not isinstance(rom_ids, list)
+        or not all(
+            isinstance(rom_id, str) and rom_id.strip()
+            for rom_id in rom_ids
+        )
+    ):
+        logger.warning(
+            'BULK_RENDER: Invalid ROM ID inventory.'
+        )
+        return
+
+    rom_ids = list(dict.fromkeys(rom_ids))
+
+    if not rom_ids:
+        logger.debug(
+            'BULK_RENDER: No changed ROMs; skipping rendering.'
+        )
+        return
+
+    logger.info(
+        'BULK_RENDER: Starting for %s changed ROMs.',
+        len(rom_ids)
+    )
+
+    collection_ids = set()
+    source_ids = set()
+    valid_rom_count = 0
+    rendered_collections = 0
+    rendered_sources = 0
+    rendered_virtual_collections = 0
+    rendered_virtual_categories = 0
+
+    uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
+
+    with uow:
+        roms_repository = ROMsRepository(uow)
+        romcollections_repository = ROMCollectionRepository(uow)
+        sources_repository = SourcesRepository(uow)
+        categories_repository = CategoryRepository(uow)
+        views_repository = ViewRepository(globals.g_PATHS)
+
+        for rom_id in rom_ids:
+            rom = roms_repository.find_rom(rom_id)
+
+            if rom is None:
+                logger.warning(
+                    'BULK_RENDER: Skipping missing ROM %s',
+                    rom_id
+                )
+                continue
+
+            valid_rom_count += 1
+
+            source_id = rom.get_scanned_by()
+
+            if source_id:
+                source_ids.add(source_id)
+
+            collections = (
+                romcollections_repository.find_romcollections_by_rom(
+                    rom_id
+                )
+            )
+
+            for collection in collections:
+                collection_ids.add(collection.get_id())
+
+        if not valid_rom_count:
+            logger.warning(
+                'BULK_RENDER: No changed ROMs remain in library.'
+            )
+            return
+
+        for collection_id in sorted(collection_ids):
+            collection = (
+                romcollections_repository.find_romcollection(
+                    collection_id
+                )
+            )
+
+            if collection is None:
+                logger.warning(
+                    'BULK_RENDER: Skipping missing collection %s',
+                    collection_id
+                )
+                continue
+
+            view_data = _render_romcollection_view(
+                collection, roms_repository
+            )
+
+            views_repository.store_view(
+                collection.get_id(),
+                collection.get_type(),
+                view_data
+            )
+
+            rendered_collections += 1
+
+            logger.debug(
+                'BULK_RENDER: Regenerated collection %s',
+                collection_id
+            )
+
+        for source_id in sorted(source_ids):
+            source = sources_repository.find(source_id)
+
+            if source is None:
+                logger.warning(
+                    'BULK_RENDER: Skipping missing source %s',
+                    source_id
+                )
+                continue
+
+            view_data = _render_source_view(
+                source, roms_repository
+            )
+
+            views_repository.store_view(
+                source.get_id(),
+                source.get_type(),
+                view_data
+            )
+
+            rendered_sources += 1
+
+            logger.debug(
+                'BULK_RENDER: Regenerated source %s',
+                source_id
+            )
+
+        for vcollection_id in AKL_REVIVAL_VCOLLECTIONS:
+            vcollection = VirtualCollectionFactory.create(
+                vcollection_id
+            )
+
+            if vcollection is None:
+                continue
+
+            view_data = _render_romcollection_view(
+                vcollection, roms_repository
+            )
+
+            views_repository.store_view(
+                vcollection.get_id(),
+                vcollection.get_type(),
+                view_data
+            )
+
+            rendered_virtual_collections += 1
+
+        views_repository.cleanup_all_virtual_category_views()
+
+        root_vcategory = VirtualCategoryFactory.create(constants.VCATEGORY_ROOT_ID)
+        logger.debug('Processing root virtual category')
+        _render_category_view(root_vcategory, categories_repository, romcollections_repository,
+                              roms_repository, views_repository, True, force_rendering=True)
+
+        for vcategory_id in constants.VCATEGORIES:
+            vcategory = VirtualCategoryFactory.create(
+                vcategory_id
+            )
+
+            if vcategory is None:
+                continue
+
+            _render_category_view(
+                vcategory,
+                categories_repository,
+                romcollections_repository,
+                roms_repository,
+                views_repository,
+                force_rendering=True
+            )
+
+            rendered_virtual_categories += 1
+
+    logger.info(
+        'BULK_RENDER: Completed roms=%s collections=%s '
+        'sources=%s virtual_collections=%s virtual_categories=%s',
+        valid_rom_count,
+        rendered_collections,
+        rendered_sources,
+        rendered_virtual_collections,
+        rendered_virtual_categories
+    )
+
+    kodi.refresh_container()
+
+
+
+
+@AppMediator.register('RENDER_DEAD_ROM_REMOVAL_VIEWS')
+def cmd_render_dead_rom_removal_views(args):
+    """Refresh affected views after committed ROM removal."""
+
+    if not isinstance(args, dict):
+        raise ValueError("Invalid removal rendering inventory")
+
+    removed_count = args.get("removed_count")
+
+    if type(removed_count) is not int or removed_count <= 0:
+        raise ValueError("Invalid removed ROM count")
+
+    def validated_ids(key):
+        values = args.get(key)
+
+        if not isinstance(values, list):
+            raise ValueError(f"Invalid {key}")
+
+        if not all(
+            isinstance(value, str) and value.strip()
+            for value in values
+        ):
+            raise ValueError(f"Invalid ID in {key}")
+
+        return set(values)
+
+    removed_ids = validated_ids("removed_rom_ids")
+    source_ids = validated_ids("source_ids")
+    collection_ids = validated_ids("collection_ids")
+    category_ids = validated_ids("category_ids")
+
+    if len(removed_ids) != removed_count:
+        raise ValueError("Removed ROM inventory mismatch")
+
+    root_affected = args.get("root_category_affected")
+
+    if type(root_affected) is not bool:
+        raise ValueError("Invalid root category indicator")
+
+    logger.info(
+        "DEAD_ROM_RENDER: Starting for %d removed ROMs.",
+        removed_count,
+    )
+
+    # Direct category memberships may affect the root and
+    # parent category views. Use the existing full renderer
+    # for this less common case.
+    if category_ids or root_affected:
+        logger.info(
+            "DEAD_ROM_RENDER: Category memberships affected; "
+            "performing full view rebuild."
+        )
+
+        cmd_render_views_data({"force": True})
+        cmd_render_sources_view_data({})
+        cmd_render_virtual_views({})
+
+        logger.info(
+            "DEAD_ROM_RENDER: Full view rebuild completed."
+        )
+        return True
+
+    rendered_collections = 0
+    rendered_sources = 0
+    rendered_virtual_collections = 0
+    rendered_virtual_categories = 0
+
+    uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
+
+    with uow:
+        roms_repository = ROMsRepository(uow)
+        romcollections_repository = ROMCollectionRepository(uow)
+        sources_repository = SourcesRepository(uow)
+        categories_repository = CategoryRepository(uow)
+        views_repository = ViewRepository(globals.g_PATHS)
+
+        for collection_id in sorted(collection_ids):
+            collection = (
+                romcollections_repository.find_romcollection(
+                    collection_id
+                )
+            )
+
+            if collection is None:
+                logger.warning(
+                    'DEAD_ROM_RENDER: Skipping missing collection %s',
+                    collection_id
+                )
+                continue
+
+            view_data = _render_romcollection_view(
+                collection, roms_repository
+            )
+
+            views_repository.store_view(
+                collection.get_id(),
+                collection.get_type(),
+                view_data
+            )
+
+            rendered_collections += 1
+
+            logger.debug(
+                'DEAD_ROM_RENDER: Regenerated collection %s',
+                collection_id
+            )
+
+        for source_id in sorted(source_ids):
+            source = sources_repository.find(source_id)
+
+            if source is None:
+                logger.warning(
+                    'DEAD_ROM_RENDER: Skipping missing source %s',
+                    source_id
+                )
+                continue
+
+            view_data = _render_source_view(
+                source, roms_repository
+            )
+
+            views_repository.store_view(
+                source.get_id(),
+                source.get_type(),
+                view_data
+            )
+
+            rendered_sources += 1
+
+            logger.debug(
+                'DEAD_ROM_RENDER: Regenerated source %s',
+                source_id
+            )
+
+        for vcollection_id in AKL_REVIVAL_VCOLLECTIONS:
+            vcollection = VirtualCollectionFactory.create(
+                vcollection_id
+            )
+
+            if vcollection is None:
+                continue
+
+            view_data = _render_romcollection_view(
+                vcollection, roms_repository
+            )
+
+            views_repository.store_view(
+                vcollection.get_id(),
+                vcollection.get_type(),
+                view_data
+            )
+
+            rendered_virtual_collections += 1
+
+        views_repository.cleanup_all_virtual_category_views()
+
+        root_vcategory = VirtualCategoryFactory.create(constants.VCATEGORY_ROOT_ID)
+        logger.debug('Processing root virtual category')
+        _render_category_view(root_vcategory, categories_repository, romcollections_repository,
+                              roms_repository, views_repository, True, force_rendering=True)
+
+        for vcategory_id in constants.VCATEGORIES:
+            vcategory = VirtualCategoryFactory.create(
+                vcategory_id
+            )
+
+            if vcategory is None:
+                continue
+
+            _render_category_view(
+                vcategory,
+                categories_repository,
+                romcollections_repository,
+                roms_repository,
+                views_repository,
+                force_rendering=True
+            )
+
+            rendered_virtual_categories += 1
+
+    logger.info(
+        "DEAD_ROM_RENDER: Completed removed=%d "
+        "collections=%d sources=%d "
+        "virtual_collections=%d virtual_categories=%d",
+        removed_count,
+        rendered_collections,
+        rendered_sources,
+        rendered_virtual_collections,
+        rendered_virtual_categories,
+    )
+
+    kodi.refresh_container()
+    return True
+
 
 @AppMediator.register('CLEANUP_VIEWS')
 def cmd_cleanup_views(args):
@@ -502,7 +934,7 @@ def _render_root_view(categories_repository: CategoryRepository, romcollections_
     logger.debug(f"Rendered virtual categories in {end - start}ms")
     
     start = time.time()
-    for vcollection_id in constants.VCOLLECTIONS:
+    for vcollection_id in AKL_REVIVAL_VCOLLECTIONS:
         vcollection = VirtualCollectionFactory.create(vcollection_id)
         logger.debug(f'Processing virtual collection "{vcollection.get_name()}"')
         rendered_item = _render_romcollection_listitem(vcollection)

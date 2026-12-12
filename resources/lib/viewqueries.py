@@ -737,8 +737,8 @@ def qry_container_context_menu_items(container_data) -> typing.List[typing.Tuple
 
     if is_addon_root:
         commands.append((
-            kodi.translate(44152),
-            _context_menu_url_for('/execute/command/scrape_systems')
+            kodi.translate(44174),
+            _context_menu_url_for('/execute/command/bulk_tools')
         ))
         commands.append((
             kodi.translate(44161),
@@ -810,7 +810,28 @@ def qry_listitem_context_menu_items(list_item_data, container_data) -> typing.Li
         ))
         commands.append((kodi.translate(40883), _context_menu_url_for(f'/rom/edit/{item_id}')))
         commands.append((kodi.translate(40884), _context_menu_url_for('/execute/command/link_rom', {'rom_id': item_id})))
-        commands.append((kodi.translate(40885), _context_menu_url_for('/execute/command/add_rom_to_favourites', {'rom_id': item_id})))
+        favourite = (
+            properties.get(constants.AKL_INFAV_BOOL_LABEL)
+            == constants.AKL_INFAV_BOOL_VALUE_TRUE
+            or container_id == constants.VCOLLECTION_FAVOURITES_ID
+        )
+
+        if favourite:
+            commands.append((
+                kodi.translate(44182),
+                _context_menu_url_for(
+                    '/execute/command/remove_rom_from_favourites',
+                    {'rom_id': item_id}
+                )
+            ))
+        else:
+            commands.append((
+                kodi.translate(40885),
+                _context_menu_url_for(
+                    '/execute/command/add_rom_to_favourites',
+                    {'rom_id': item_id}
+                )
+            ))
         
     if is_category:
         commands.append((kodi.translate(40886), _context_menu_url_for(f'/categories/view/{item_id}')))

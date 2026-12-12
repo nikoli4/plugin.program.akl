@@ -1866,89 +1866,62 @@ def cmd_process_managed_launch(args):
 
 
 
-@AppMediator.register('ADD_ROM_TO_FAVOURITES')
+def _set_rom_favourite_status(args, favourite):
+    """Persist explicit favourite status before regenerating views."""
+    rom_id = args.get('rom_id') if isinstance(args, dict) else None
 
-
-
-
-def cmd_add_rom_to_favourites(args):
-
-
-
-
-    rom_id: str = args['rom_id'] if 'rom_id' in args else None
-
-
-
-
-    if rom_id is None:
-
-
-
-
-        logger.warning('No rom id supplied.')
-
-
-
-
+    if not isinstance(rom_id, str) or not rom_id.strip():
+        logger.warning('No valid ROM ID supplied.')
         kodi.notify_warn(kodi.translate(40951))
+        return False
+
+    try:
+        uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
+
+        with uow:
+            uow.begin_immediate()
+            repository = ROMsRepository(uow)
+            changed = repository.set_rom_favourite(
+                rom_id, favourite
+            )
+
+            if changed:
+                uow.commit()
+
+    except Exception:
+        logger.exception(
+            'Unable to update favourite status for ROM %s',
+            rom_id
+        )
+        kodi.notify_warn(kodi.translate(44183))
+        return False
+
+    if changed:
+        logger.debug(
+            'ROM %s favourite status set to %s',
+            rom_id, favourite
+        )
+
+        try:
+            AppMediator.async_cmd(
+                'RENDER_BULK_ROM_VIEWS',
+                {'rom_ids': [rom_id]}
+            )
+        except Exception:
+            logger.exception(
+                'Favourite status saved, but view refresh failed'
+            )
+            kodi.notify_warn(kodi.translate(44184))
+
+    return True
 
 
+@AppMediator.register('ADD_ROM_TO_FAVOURITES')
+def cmd_add_rom_to_favourites(args):
+    return _set_rom_favourite_status(args, True)
 
 
-        return
+@AppMediator.register('REMOVE_ROM_FROM_FAVOURITES')
+def cmd_remove_rom_from_favourites(args):
+    return _set_rom_favourite_status(args, False)
 
-
-
-
-
-
-
-
-
-    uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
-
-
-
-
-    with uow:
-
-
-
-
-        repository = ROMsRepository(uow)
-
-
-
-
-        rom = repository.find_rom(rom_id)
-
-
-
-
-        rom.add_to_favourites()
-
-
-
-
-        repository.update_rom(rom)
-
-
-
-
-        uow.commit()
-
-
-
-
-
-
-
-
-
-    logger.debug(f'Added ROM {rom.get_rom_identifier()} to favourites')
-
-
-
-
-    AppMediator.async_cmd('RENDER_VCOLLECTION_VIEW', {'vcollection_id': constants.VCOLLECTION_FAVOURITES_ID})

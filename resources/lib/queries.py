@@ -322,18 +322,11 @@ SELECT_ROM_ASSET_MAPPINGS_BY_SOURCE = """
         AND r.scanned_by_id = ?
 """
                                     
-SELECT_STANDALONE_ROMS = "SELECT r.* FROM vw_roms AS r WHERE r.scanned_by_id = ''"
-SELECT_STANDALONE_ROM_ASSETS = "SELECT ra.* FROM vw_rom_assets AS ra INNER JOIN roms AS r ON r.id = ra.rom_id AND r.scanned_by_id = ''"
-SELECT_STANDALONE_ROM_ASSETPATHS = """
-    SELECT rap.* FROM vw_rom_asset_paths AS rap INNER JOIN roms AS r ON r.id = rap.rom_id AND r.scanned_by_id = ''
-"""
-SELECT_STANDALONE_ROM_TAGS = "SELECT rt.* FROM vw_rom_tags AS rt INNER JOIN roms AS r ON r.id = rt.rom_id AND r.scanned_by_id = ''"
-SELECT_STANDALONE_ROM_ASSET_MAPPINGS = """
-    SELECT am.*, mm.metadata_id FROM assetmappings AS am
-    INNER JOIN metadata_assetmappings AS mm ON mm.assetmapping_id = am.id
-    INNER JOIN roms AS r ON mm.metadata_id = r.metadata_id
-        AND r.scanned_by_id = ''
-"""
+SELECT_STANDALONE_ROMS = "SELECT r.* FROM vw_roms AS r WHERE r.scanned_by_id IS NULL AND NOT EXISTS (SELECT 1 FROM scanned_roms_data AS detached WHERE detached.rom_id = r.id AND detached.data_key = 'source_detached' AND detached.data_value = '1')"
+SELECT_STANDALONE_ROM_ASSETS = "SELECT ra.* FROM vw_rom_assets AS ra INNER JOIN roms AS r ON r.id = ra.rom_id AND r.scanned_by_id IS NULL AND NOT EXISTS (SELECT 1 FROM scanned_roms_data AS detached WHERE detached.rom_id = r.id AND detached.data_key = 'source_detached' AND detached.data_value = '1')"
+SELECT_STANDALONE_ROM_ASSETPATHS = "\n    SELECT rap.* FROM vw_rom_asset_paths AS rap INNER JOIN roms AS r ON r.id = rap.rom_id AND r.scanned_by_id IS NULL AND NOT EXISTS (SELECT 1 FROM scanned_roms_data AS detached WHERE detached.rom_id = r.id AND detached.data_key = 'source_detached' AND detached.data_value = '1')\n"
+SELECT_STANDALONE_ROM_TAGS = "SELECT rt.* FROM vw_rom_tags AS rt INNER JOIN roms AS r ON r.id = rt.rom_id AND r.scanned_by_id IS NULL AND NOT EXISTS (SELECT 1 FROM scanned_roms_data AS detached WHERE detached.rom_id = r.id AND detached.data_key = 'source_detached' AND detached.data_value = '1')"
+SELECT_STANDALONE_ROM_ASSET_MAPPINGS = "\n    SELECT am.*, mm.metadata_id FROM assetmappings AS am\n    INNER JOIN metadata_assetmappings AS mm ON mm.assetmapping_id = am.id\n    INNER JOIN roms AS r ON mm.metadata_id = r.metadata_id\n        AND r.scanned_by_id IS NULL AND NOT EXISTS (SELECT 1 FROM scanned_roms_data AS detached WHERE detached.rom_id = r.id AND detached.data_key = 'source_detached' AND detached.data_value = '1')\n"
                                     
 SELECT_ROMS_BY_ROOT_CATEGORY = """
     SELECT r.* FROM vw_roms AS r
@@ -388,6 +381,32 @@ INSERT_ROM = """
     """
 
 SELECT_MY_FAVOURITES = "SELECT * FROM vw_roms WHERE is_favourite = 1"
+
+# ROMs preserved after source deletion without a valid collection
+SELECT_UNASSIGNED_ROMS = "SELECT r.* FROM vw_roms AS r WHERE \n    r.scanned_by_id IS NULL\n    AND EXISTS (\n        SELECT 1\n        FROM scanned_roms_data AS detached\n        WHERE detached.rom_id = r.id\n          AND detached.data_key = 'source_detached'\n          AND detached.data_value = '1'\n    )\n    AND NOT EXISTS (\n        SELECT 1\n        FROM roms_in_romcollection AS membership\n        INNER JOIN romcollections AS collection\n            ON collection.id = membership.romcollection_id\n        WHERE membership.rom_id = r.id\n    )\n ORDER BY r.m_name"
+SELECT_UNASSIGNED_ROM_ASSETPATHS = """
+    SELECT rap.*
+    FROM vw_rom_asset_paths AS rap
+    INNER JOIN roms AS r ON r.id = rap.rom_id
+    WHERE r.scanned_by_id IS NULL
+      AND EXISTS (
+          SELECT 1
+          FROM scanned_roms_data AS detached
+          WHERE detached.rom_id = r.id
+            AND detached.data_key = 'source_detached'
+            AND detached.data_value = '1'
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM roms_in_romcollection AS membership
+          INNER JOIN romcollections AS collection
+              ON collection.id = membership.romcollection_id
+          WHERE membership.rom_id = r.id
+      )
+"""
+
+SELECT_UNASSIGNED_ROM_ASSETS = "SELECT ra.* FROM vw_rom_assets AS ra INNER JOIN roms AS r ON r.id = ra.rom_id WHERE \n    r.scanned_by_id IS NULL\n    AND EXISTS (\n        SELECT 1\n        FROM scanned_roms_data AS detached\n        WHERE detached.rom_id = r.id\n          AND detached.data_key = 'source_detached'\n          AND detached.data_value = '1'\n    )\n    AND NOT EXISTS (\n        SELECT 1\n        FROM roms_in_romcollection AS membership\n        INNER JOIN romcollections AS collection\n            ON collection.id = membership.romcollection_id\n        WHERE membership.rom_id = r.id\n    )\n"
+
 SELECT_RECENTLY_PLAYED_ROMS = """
     SELECT * FROM vw_roms
     WHERE last_launch_timestamp IS NOT NULL
@@ -470,9 +489,7 @@ SELECT_ROM_SCANNED_DATA_BY_ROOT_CATEGORY = """
     SELECT s.* FROM scanned_roms_data AS s INNER JOIN roms_in_category AS rc
     ON rc.rom_id = s.rom_id AND rc.category_id IS NULL
     """
-SELECT_STANDALONE_ROM_SCANNED_DATA = """
-    SELECT s.* FROM scanned_roms_data AS s INNER JOIN roms AS r ON r.id = s.rom_id AND r.scanned_by_id = ''
-"""
+SELECT_STANDALONE_ROM_SCANNED_DATA = "\n    SELECT s.* FROM scanned_roms_data AS s INNER JOIN roms AS r ON r.id = s.rom_id AND r.scanned_by_id IS NULL AND NOT EXISTS (SELECT 1 FROM scanned_roms_data AS detached WHERE detached.rom_id = r.id AND detached.data_key = 'source_detached' AND detached.data_value = '1')\n"
 DELETE_SCANNED_DATA = "DELETE FROM scanned_roms_data WHERE rom_id = ?"
 
 SELECT_TAGS = "SELECT * FROM tags"
@@ -561,3 +578,169 @@ SELECT_LAUNCHERS = """
 INSERT_LAUNCHER = "INSERT INTO launchers (id, name, akl_addon_id, settings) VALUES (?,?,?,?)"
 UPDATE_LAUNCHER = "UPDATE launchers SET name = ?, settings = ? WHERE id = ?"
 DELETE_LAUNCHER = "DELETE FROM launchers WHERE id = ?"
+
+
+# Restricted bulk scraper persistence.
+# These queries intentionally exclude operational ROM state,
+# scanner data, launchers, asset mappings and user preferences.
+
+UPDATE_SCRAPED_ROM_METADATA = """
+    UPDATE metadata
+    SET year=?, genre=?, developer=?, rating=?, plot=?
+    WHERE id=?
+    """
+
+UPDATE_SCRAPED_ROM_FIELDS = """
+    UPDATE roms
+    SET name=?, num_of_players=?, num_of_players_online=?,
+        esrb_rating=?, pegi_rating=?,
+        updated_on=CURRENT_TIMESTAMP
+    WHERE id=?
+    """
+
+
+# Restricted bulk scraper artwork persistence.
+# Existing assets must belong exclusively to the intended ROM.
+# Asset types and ownership relationships must remain unchanged.
+
+SELECT_SCRAPED_ROM_ASSET_OWNERSHIP = """
+    SELECT assets.id, assets.filepath, assets.asset_type
+    FROM assets
+    WHERE assets.id = ?
+      AND assets.asset_type = ?
+      AND EXISTS (
+          SELECT 1 FROM rom_assets
+          WHERE rom_assets.asset_id = assets.id
+            AND rom_assets.rom_id = ?
+      )
+      AND (
+          SELECT COUNT(*) FROM rom_assets
+          WHERE rom_assets.asset_id = assets.id
+      ) = 1
+      AND NOT EXISTS (
+          SELECT 1 FROM category_assets
+          WHERE category_assets.asset_id = assets.id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM romcollection_assets
+          WHERE romcollection_assets.asset_id = assets.id
+      )
+    """
+
+UPDATE_SCRAPED_ROM_ASSET = """
+    UPDATE assets
+    SET filepath = ?
+    WHERE id = ?
+      AND asset_type = ?
+      AND EXISTS (
+          SELECT 1 FROM rom_assets
+          WHERE rom_assets.asset_id = assets.id
+            AND rom_assets.rom_id = ?
+      )
+      AND (
+          SELECT COUNT(*) FROM rom_assets
+          WHERE rom_assets.asset_id = assets.id
+      ) = 1
+      AND NOT EXISTS (
+          SELECT 1 FROM category_assets
+          WHERE category_assets.asset_id = assets.id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM romcollection_assets
+          WHERE romcollection_assets.asset_id = assets.id
+      )
+    """
+
+
+# Restricted bulk scraper additive tag persistence.
+# Never delete or replace existing tag associations.
+
+SELECT_SCRAPED_ROM_METADATA_OWNERSHIP = """
+    SELECT metadata.id AS metadata_id
+    FROM metadata
+    INNER JOIN roms ON roms.metadata_id = metadata.id
+    WHERE metadata.id = ?
+      AND roms.id = ?
+      AND (
+          SELECT COUNT(*) FROM roms AS owners
+          WHERE owners.metadata_id = metadata.id
+      ) = 1
+      AND NOT EXISTS (
+          SELECT 1 FROM categories
+          WHERE categories.metadata_id = metadata.id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM romcollections
+          WHERE romcollections.metadata_id = metadata.id
+      )
+    """
+
+ADD_SCRAPED_ROM_TAG = """
+    INSERT INTO metatags (metadata_id, tag_id)
+    SELECT metadata.id, tags.id
+    FROM metadata
+    INNER JOIN roms ON roms.metadata_id = metadata.id
+    CROSS JOIN tags
+    WHERE metadata.id = ?
+      AND roms.id = ?
+      AND tags.id = ?
+      AND (
+          SELECT COUNT(*) FROM roms AS owners
+          WHERE owners.metadata_id = metadata.id
+      ) = 1
+      AND NOT EXISTS (
+          SELECT 1 FROM categories
+          WHERE categories.metadata_id = metadata.id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM romcollections
+          WHERE romcollections.metadata_id = metadata.id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM metatags AS existing
+          WHERE existing.metadata_id = metadata.id
+            AND existing.tag_id = tags.id
+      )
+    """
+
+
+# Retrieve every artwork association for a ROM and asset type.
+# Do not collapse duplicate records or duplicate associations.
+
+SELECT_SCRAPED_ROM_ASSETS_BY_TYPE = """
+    SELECT assets.id, assets.filepath, assets.asset_type,
+           rom_assets.rom_id
+    FROM rom_assets
+    INNER JOIN assets ON assets.id = rom_assets.asset_id
+    INNER JOIN roms ON roms.id = rom_assets.rom_id
+    WHERE rom_assets.rom_id = ?
+      AND assets.asset_type = ?
+    ORDER BY assets.id
+    """
+
+
+SELECT_SCAN_SOURCES_BY_ROMCOLLECTION = """
+    SELECT s.*
+    FROM vw_sources AS s
+    WHERE EXISTS (
+        SELECT 1
+        FROM collection_source_ruleset AS csr
+        WHERE csr.collection_id = ?
+        AND (
+            csr.source_id = s.id
+            OR csr.source_id IS NULL
+        )
+    )
+    ORDER BY s.name, s.id
+"""
+
+
+SELECT_ROM_FAVOURITE_STATUS = """
+SELECT is_favourite FROM roms WHERE id = ?
+"""
+
+UPDATE_ROM_FAVOURITE_STATUS = """
+UPDATE roms
+SET is_favourite = ?, updated_on = CURRENT_TIMESTAMP
+WHERE id = ?
+"""

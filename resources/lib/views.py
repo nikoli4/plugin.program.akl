@@ -208,26 +208,65 @@ def vw_route_search_collection(view_id: str):
 def vw_route_render_virtual_view(view_id: str):
     obj_type = vw_get_object_type_by_url(router.path)
     container = viewqueries.qry_get_view_items(view_id, obj_type)
-    container_context_items = viewqueries.qry_container_context_menu_items(container)
-    container_type = container['obj_type'] if 'obj_type' in container else constants.OBJ_NONE
 
-    filter_type = router.args['filter'][0] if 'filter' in router.args else None
-    filter_term = router.args['term'][0] if 'term' in router.args else None
-    filter = vw_create_filter(filter_type, filter_term)
-    
-    if container is None:
-        kodi.notify(kodi.translate(40961))
-    elif len(container['items']) == 0:
-        if container_type == constants.OBJ_CATEGORY_VIRTUAL:
-            if kodi.dialog_yesno(kodi.translate(41048).format(container['name'])):
-                AppMediator.async_cmd('RENDER_VCATEGORY_VIEW', {'vcategory_id': container['id']})
-        if container_type == constants.OBJ_COLLECTION_VIRTUAL:
-            if kodi.dialog_yesno(kodi.translate(41049).format(container['name'])):
-                AppMediator.async_cmd('RENDER_VCATEGORY_VIEW', {'vcategory_id': container['parent_id']})
+    # A missing or malformed generated view is not the same
+    # as a valid generated view containing zero items.
+    valid_container = (
+        isinstance(container, dict)
+        and container.get('id') == view_id
+        and container.get('obj_type') == obj_type
+        and isinstance(container.get('name'), str)
+        and isinstance(container.get('items'), list)
+        and all(isinstance(item, dict) for item in container['items'])
+    )
+
+    if not valid_container:
+        logger.warning(
+            'Missing or invalid generated virtual view: %s',
+            view_id
+        )
+
+        if obj_type == constants.OBJ_CATEGORY_VIRTUAL:
+            if kodi.dialog_yesno(kodi.translate(44187)):
+                AppMediator.async_cmd(
+                    'RENDER_VCATEGORY_VIEW',
+                    {'vcategory_id': view_id}
+                )
+        elif obj_type == constants.OBJ_COLLECTION_VIRTUAL:
+            if kodi.dialog_yesno(kodi.translate(44187)):
+                AppMediator.async_cmd(
+                    'RENDER_VCOLLECTION_VIEW',
+                    {'vcollection_id': view_id}
+                )
+        else:
+            kodi.notify(kodi.translate(40961))
+
+    elif not container['items']:
+        # Empty generated views are legitimate and must not
+        # repeatedly request regeneration.
+        if view_id == constants.VCOLLECTION_FAVOURITES_ID:
+            kodi.dialog_OK(kodi.translate(44185))
+        elif view_id != 'unassigned_roms':
+            kodi.dialog_OK(
+                kodi.translate(44186).format(container['name'])
+            )
+
     else:
+        container_context_items = (
+            viewqueries.qry_container_context_menu_items(container)
+        )
+
+        filter_type = router.args['filter'][0] if 'filter' in router.args else None
+        filter_term = router.args['term'][0] if 'term' in router.args else None
+        filter = vw_create_filter(filter_type, filter_term)
+
         _render_list_items(container, container_context_items, filter)
-        
-    xbmcplugin.endOfDirectory(handle=router.handle, succeeded=True, cacheToDisc=False)
+
+    xbmcplugin.endOfDirectory(
+        handle=router.handle,
+        succeeded=True,
+        cacheToDisc=False
+    )
 
 
 @router.route('/collection/virtual/<category_id>/items')

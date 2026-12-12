@@ -284,6 +284,7 @@ def cmd_rom_remove(args):
         uow.commit()
         
     AppMediator.async_cmd('RENDER_ROMCOLLECTION_VIEW', {'romcollection_id': selected_option.get_id()})
+    AppMediator.async_cmd('RENDER_UNASSIGNED_ROMS_VIEW')
     
     kodi.notify(kodi.translate(41196).format(rom.get_name(), selected_option.get_name()))
     AppMediator.sync_cmd(EDIT_ROM, args)
@@ -901,6 +902,7 @@ def cmd_link_rom(args):
     if selected_type == 0:
         kodi.notify(kodi.translate(41188).format(rom.get_name(), selected_destination.get_name()))
         AppMediator.async_cmd('RENDER_ROMCOLLECTION_VIEW', {'romcollection_id': selected_destination.get_id()})
+        AppMediator.async_cmd('RENDER_UNASSIGNED_ROMS_VIEW')
     else:
         kodi.notify(kodi.translate(41187).format(rom.get_name(), selected_destination.get_name()))
         AppMediator.async_cmd('RENDER_CATEGORY_VIEW', {'category_id': selected_destination.get_id()})

@@ -63,6 +63,11 @@ from resources.lib.repositories import UnitOfWork
 
 
 from resources.lib.webservice import WebService
+from resources.lib.bulk_scrape_sessions import bulk_scrape_sessions
+from resources.lib.bulk_scrape_startup import (
+    reconcile_startup_recovery,
+    initialize_startup_recovery,
+)
 
 
 
@@ -271,6 +276,10 @@ class AppService(object):
 
 
         kodi.set_windowprop('akl_server_state', 'STARTING')
+        bulk_scrape_sessions.set_readiness(
+            False,
+            "Bulk storage startup checks are pending."
+        )
 
 
 
@@ -318,63 +327,224 @@ class AppService(object):
 
 
 
+        database_path = (
+            globals.g_PATHS.DATABASE_FILE_PATH.getPathTranslated()
+        )
+
+        recovery = reconcile_startup_recovery(database_path)
+
+        maintenance_allowed = (
+            recovery.get("maintenance_allowed") is True
+        )
+
+        migration_failed = False
+
+        logger.info(
+            "BULK_RECOVERY: Startup status=%s; %s",
+            recovery.get("status"),
+            recovery.get("message"),
+        )
+
+        for warning in recovery.get("warnings", ()):
+            logger.warning("BULK_RECOVERY: %s", warning)
+
+        if not maintenance_allowed:
+            bulk_scrape_sessions.set_readiness(
+                False,
+                recovery.get("message")
+                or "Unresolved bulk recovery evidence."
+            )
+
+            logger.warning(
+                "BULK_RECOVERY: Database maintenance and "
+                "bulk scraping are disabled."
+            )
+
         uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
 
-
-
         if not uow.check_database():
+            if not maintenance_allowed:
+                logger.error(
+                    "BULK_RECOVERY: Database setup is blocked "
+                    "by unresolved recovery evidence."
+                )
+                kodi.notify_error(kodi.translate(40954))
+                kodi.set_windowprop(
+                    'akl_server_state', 'STOPPED'
+                )
+                return
 
-
-
-            logger.info("No database present. Going to create database file.")
-
-
-
+            logger.info(
+                "No database present. Going to create database file."
+            )
             self._initial_setup(uow)
-
-
-
-
-
-
 
         db_version = uow.get_database_version()
 
-
-
         logger.debug(f'db.version       "{db_version}"')
 
-
-
-        if db_version is None or LooseVersion(db_version) < LooseVersion(globals.addon_version):
-
-
+        if (
+            db_version is None
+            or LooseVersion(db_version)
+                < LooseVersion(globals.addon_version)
+        ):
+            if not maintenance_allowed:
+                logger.error(
+                    "BULK_RECOVERY: Required database upgrade "
+                    "is blocked by unresolved recovery evidence."
+                )
+                kodi.notify_error(kodi.translate(40954))
+                kodi.set_windowprop(
+                    'akl_server_state', 'STOPPED'
+                )
+                return
 
             try:
+                self._do_version_upgrade(
+                    uow, LooseVersion(db_version)
+                )
+            except Exception:
+                migration_failed = True
+                logger.exception(
+                    "Failure while doing database migration"
+                )
+                kodi.notify_error(kodi.translate(40954))
+
+        if maintenance_allowed and not migration_failed:
+            initialization = initialize_startup_recovery(
+                database_path
+            )
+
+            ready = (
+                initialization.get("ready") is True
+                and initialization.get("maintenance_allowed") is True
+                and initialization.get("status") == "ready"
+            )
+
+            bulk_scrape_sessions.set_readiness(
+                ready,
+                initialization.get("message")
+                or "Bulk storage initialization is incomplete."
+            )
+
+            logger.info(
+                "BULK_RECOVERY: Initialization status=%s; %s",
+                initialization.get("status"),
+                initialization.get("message"),
+            )
+
+            for warning in initialization.get("warnings", ()):
+                logger.warning("BULK_RECOVERY: %s", warning)
+
+            # Respect recovery initialization's maintenance decision.
+            maintenance_allowed = (
+                maintenance_allowed
+                and initialization.get("maintenance_allowed") is True
+            )
 
 
+            if not ready:
+                logger.warning(
+                    "BULK_RECOVERY: Bulk scraping remains disabled."
+                )
 
-                self._do_version_upgrade(uow, LooseVersion(db_version))
+        elif migration_failed:
+            bulk_scrape_sessions.set_readiness(
+                False,
+                "Database migration failed."
+            )
 
+        # Repair historical database relationships before automatic
+        # scanning or webservice startup.
+        if maintenance_allowed and not migration_failed:
+            try:
+                from resources.lib.database_integrity import (
+                    repair_database_integrity
+                )
 
+                integrity_result = repair_database_integrity(
+                    database_path
+                )
+
+                logger.info(
+                    "DB_INTEGRITY: Startup status=%s; changes=%s",
+                    integrity_result.get("status"),
+                    integrity_result.get("changes", {})
+                )
 
             except Exception:
+                logger.exception(
+                    "DB_INTEGRITY: Startup blocked because "
+                    "database integrity could not be verified."
+                )
 
-
-
-                logger.exception("Failure while doing database migration")
-
-
+                bulk_scrape_sessions.set_readiness(
+                    False,
+                    "Database integrity repair failed."
+                )
 
                 kodi.notify_error(kodi.translate(40954))
 
+                kodi.set_windowprop(
+                    'akl_server_state', 'STOPPED'
+                )
+
+                return
 
 
+        if not maintenance_allowed or migration_failed:
+            reason = (
+                "Database migration failed."
+                if migration_failed
+                else "Unresolved database recovery prevents maintenance."
+            )
 
+            logger.error(
+                "DB_STARTUP: Service startup blocked: %s",
+                reason
+            )
 
+            bulk_scrape_sessions.set_readiness(
+                False,
+                reason
+            )
 
+            kodi.set_windowprop(
+                'akl_server_state', 'STOPPED'
+            )
 
-        if self._last_time_scanned_is_too_long_ago():
+            if not migration_failed:
+                kodi.notify_error(kodi.translate(40954))
+
+            return
+
+        # Scan queues are runtime-only. Never resume an abandoned
+        # operation using stale Kodi window properties.
+        from resources.lib import collection_scan_queue
+
+        with globals.collection_scan_lock:
+            if collection_scan_queue.has_active_update(
+                kodi.get_windowprop
+            ):
+                kodi.clear_windowprops(
+                    list(collection_scan_queue.ALL_MARKERS),
+                    prefix=collection_scan_queue.PREFIX
+                )
+
+                logger.info(
+                    "BULK_SCAN_ROMS: Cleared abandoned startup "
+                    "library update markers."
+                )
+            else:
+                logger.info(
+                    "BULK_SCAN_ROMS: Startup scan queue is idle."
+                )
+
+        if (
+            maintenance_allowed
+            and not migration_failed
+            and self._last_time_scanned_is_too_long_ago()
+        ):
 
 
 
@@ -420,7 +590,8 @@ class AppService(object):
 
         # Complete verified Steam launch bookkeeping before restoring the UI.
         try:
-            self._process_pending_managed_steam_launches()
+            if maintenance_allowed and not migration_failed:
+                self._process_pending_managed_steam_launches()
         except Exception:
             logger.exception(
                 'Managed Steam startup: unexpected processing failure'
@@ -428,13 +599,19 @@ class AppService(object):
 
         self._restore_pending_collection()
 
+        # Normalize legacy standalone ROM source IDs before rendering views.
+        if maintenance_allowed and not migration_failed:
+            self._run_standalone_source_migration()
+
         # Rebuild cached views once after the ROM URL format upgrade.
         # This runs after managed-launcher collection restoration.
-        self._run_rom_url_view_migration()
+        if maintenance_allowed and not migration_failed:
+            self._run_rom_url_view_migration()
 
         # Inherit missing collection launchers from associated sources once.
         # Existing collection launchers and ROM overrides are preserved.
-        self._run_collection_launcher_inheritance_migration()
+        if maintenance_allowed and not migration_failed:
+            self._run_collection_launcher_inheritance_migration()
 
 
 
@@ -1026,6 +1203,11 @@ class AppService(object):
 
 
 
+        bulk_scrape_sessions.set_readiness(
+            False,
+            "AKL service is shutting down."
+        )
+
         logger.debug("Shutting down AKL service")
 
 
@@ -1181,6 +1363,115 @@ class AppService(object):
 
 
 
+
+    def _run_standalone_source_migration(self):
+        """Normalize legacy standalone ROMs using an atomic DB migration."""
+        marker = 'standalone_source_null_v1'
+
+        if self.monitor.abortRequested():
+            logger.info(
+                'STANDALONE_SOURCE_MIGRATION: Shutdown requested; deferred.'
+            )
+            return
+
+        uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
+
+        try:
+            with uow:
+                existing = uow.execute(
+                    """
+                    SELECT applied
+                    FROM akl_migrations
+                    WHERE migration_file = ?
+                    """,
+                    marker
+                ).fetchone()
+
+                if existing and existing['applied'] == 1:
+                    logger.debug(
+                        'STANDALONE_SOURCE_MIGRATION: Already completed.'
+                    )
+                    return
+
+                logger.info(
+                    'STANDALONE_SOURCE_MIGRATION: Starting one-time migration.'
+                )
+
+                before = {
+                    tuple(row.values())
+                    for row in uow.execute(
+                        'PRAGMA foreign_key_check'
+                    ).fetchall()
+                }
+
+                changed = uow.execute(
+                    """
+                    UPDATE roms
+                    SET scanned_by_id = NULL
+                    WHERE scanned_by_id = ''
+                    """
+                ).rowcount
+
+                remaining = uow.execute(
+                    """
+                    SELECT COUNT(*) AS total
+                    FROM roms
+                    WHERE scanned_by_id = ''
+                    """
+                ).fetchone()['total']
+
+                if remaining:
+                    raise RuntimeError(
+                        'Legacy standalone source IDs remain after migration'
+                    )
+
+                after = {
+                    tuple(row.values())
+                    for row in uow.execute(
+                        'PRAGMA foreign_key_check'
+                    ).fetchall()
+                }
+
+                introduced = after - before
+
+                if introduced:
+                    raise RuntimeError(
+                        'Migration introduced new foreign-key violations: '
+                        + str(len(introduced))
+                    )
+
+                if self.monitor.abortRequested():
+                    logger.info(
+                        'STANDALONE_SOURCE_MIGRATION: Shutdown requested; '
+                        'rolling back.'
+                    )
+                    uow.rollback()
+                    return
+
+                uow.execute(
+                    """
+                    INSERT OR REPLACE INTO akl_migrations
+                        (migration_file, applied_version,
+                         execution_date, applied)
+                    VALUES (?, ?, CURRENT_TIMESTAMP, 1)
+                    """,
+                    marker,
+                    globals.addon_version
+                )
+
+                uow.commit()
+
+            logger.info(
+                'STANDALONE_SOURCE_MIGRATION: Completed. '
+                'Converted=%d.',
+                changed
+            )
+
+        except Exception:
+            logger.exception(
+                'STANDALONE_SOURCE_MIGRATION: Failed; '
+                'will retry on next startup.'
+            )
 
     def _run_rom_url_view_migration(self):
         """Rebuild generated views once after the ROM URL format upgrade."""

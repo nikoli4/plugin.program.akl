@@ -28,6 +28,7 @@ from resources.lib.commands.mediator import AppMediator
 from resources.lib import globals, editors
 from resources.lib.repositories import UnitOfWork, SourcesRepository, ROMsRepository, ROMsJsonFileRepository, AklAddonRepository
 from resources.lib.domain import ROM, Source, AklAddon, AssetInfo, g_assetFactory
+from resources.lib import collection_scan_queue
 
 logger = logging.getLogger(__name__)
 
@@ -309,32 +310,295 @@ def cmd_edit_source_scanner(args):
 
 @AppMediator.register('DELETE_SOURCE')
 def cmd_source_delete(args):
-    source_id: str = args['source_id'] if 'source_id' in args else None
+    source_id = args['source_id'] if 'source_id' in args else None
+
+    if not source_id:
+        logger.warning('DELETE_SOURCE: No source ID supplied.')
+        return
+
     uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
+
     with uow:
         repository = SourcesRepository(uow)
         source = repository.find(source_id)
-        source_name = source.get_name()
-        collection_ids = repository.find_romcollection_ids_by_source(source_id)
-        
-        if source.num_roms() > 0:
-            question = kodi.translate(41169).format(source_name, source.num_roms()) + \
-                kodi.translate(41066).format(source_name)
-        else:
-            question = kodi.translate(41066).format(source_name)
-    
-        ret = kodi.dialog_yesno(question)
-        if not ret:
+
+        if source is None:
+            logger.warning(
+                'DELETE_SOURCE: Source "%s" not found.',
+                source_id
+            )
             return
-            
-        logger.info(f'Deleting source "{source_name}" ID {source.get_id()}')
-        repository.delete_source(source.get_id())
+
+        source_name = source.get_name()
+        collection_ids = repository.find_romcollection_ids_by_source(
+            source_id
+        )
+
+        rom_rows = uow.execute(
+            'SELECT id, metadata_id FROM roms WHERE scanned_by_id = ?',
+            source_id
+        ).fetchall()
+
+        rom_count = len(rom_rows)
+
+        options = collections.OrderedDict()
+        options['KEEP_ROMS'] = 'Keep ROMs (recommended)'
+        options['REMOVE_ROMS'] = 'Remove ROMs from AKL database'
+
+        choice = kodi.OrdDictionaryDialog().select(
+            'Delete source: {}'.format(source_name),
+            options
+        )
+
+        if choice is None:
+            logger.info(
+                'DELETE_SOURCE: Cancelled selection for "%s".',
+                source_name
+            )
+            return
+
+        if choice == 'KEEP_ROMS':
+            confirmed = kodi.dialog_yesno(
+                'Delete source "{}" and keep all {} ROM(s)? '
+                'The ROMs, metadata, artwork and collection '
+                'memberships will remain in AKL.'.format(
+                    source_name, rom_count
+                )
+            )
+
+        elif choice == 'REMOVE_ROMS':
+            confirmed = kodi.dialog_yesno(
+                'WARNING: Remove source "{}" and DELETE {} '
+                'ROM(s) from the AKL database? '
+                'Their AKL metadata and associations will '
+                'also be removed. Physical game files '
+                'will not be deleted.'.format(
+                    source_name, rom_count
+                )
+            )
+
+        else:
+            logger.warning(
+                'DELETE_SOURCE: Unknown selection "%s".',
+                choice
+            )
+            return
+
+        if not confirmed:
+            logger.info(
+                'DELETE_SOURCE: Confirmation cancelled for "%s".',
+                source_name
+            )
+            return
+
+        if choice == 'KEEP_ROMS':
+            source_launchers = uow.execute(
+                'SELECT DISTINCT sl.launcher_id '
+                'FROM source_launchers sl '
+                'JOIN launchers l ON l.id = sl.launcher_id '
+                'WHERE sl.source_id = ?',
+                source_id
+            ).fetchall()
+
+            for rom_row in rom_rows:
+                rom_id = rom_row['id']
+
+                # Preserve existing ROM-level launcher associations.
+                existing_launchers = {
+                    row['launcher_id']
+                    for row in uow.execute(
+                        'SELECT launcher_id FROM rom_launchers '
+                        'WHERE rom_id = ?',
+                        rom_id
+                    ).fetchall()
+                }
+
+                # Source launchers must remain available regardless
+                # of the collection used to launch this ROM.
+                # A launcher present in another collection is not
+                # necessarily available in the active collection.
+                #
+                # Preserve existing ROM-specific associations and
+                # copy only source launchers missing at ROM level.
+                # Transferred launchers are not made defaults, so
+                # explicit collection defaults retain priority.
+                available_launchers = existing_launchers
+
+                for launcher_row in source_launchers:
+                    launcher_id = launcher_row['launcher_id']
+
+                    if launcher_id in available_launchers:
+                        continue
+
+                    uow.execute(
+                        'INSERT INTO rom_launchers '
+                        '(rom_id, launcher_id, is_default) '
+                        'VALUES (?, ?, 0)',
+                        rom_id, launcher_id
+                    )
+
+                    available_launchers.add(launcher_id)
+
+            # Track ROMs preserved by source deletion.
+            # Keep the marker in the same database transaction.
+            for rom_row in rom_rows:
+                rom_id = rom_row['id']
+                uow.execute(
+                    'DELETE FROM scanned_roms_data '
+                    'WHERE rom_id = ? AND data_key = ?',
+                    rom_id, 'source_detached'
+                )
+                uow.execute(
+                    'INSERT INTO scanned_roms_data '
+                    '(rom_id, data_key, data_value) '
+                    'VALUES (?, ?, ?)',
+                    rom_id, 'source_detached', '1'
+                )
+
+            uow.execute(
+                'UPDATE roms SET scanned_by_id = NULL '
+                'WHERE scanned_by_id = ?',
+                source_id
+            )
+
+            logger.info(
+                'DELETE_SOURCE: Preserved %d ROM(s) from "%s".',
+                rom_count, source_name
+            )
+
+        else:
+            rom_ids = [row['id'] for row in rom_rows]
+            metadata_ids = {
+                row['metadata_id']
+                for row in rom_rows
+                if row['metadata_id'] is not None
+            }
+
+            for rom_id in rom_ids:
+                uow.execute(
+                    'DELETE FROM managed_launches WHERE rom_id = ?',
+                    rom_id
+                )
+
+                # Explicit cleanup also supports databases where
+                # foreign-key enforcement has been disabled.
+                for table in (
+                    'rom_assetpaths',
+                    'rom_assets',
+                    'rom_launchers',
+                    'roms_in_category',
+                    'roms_in_romcollection',
+                    'scanned_roms_data'
+                ):
+                    uow.execute(
+                        'DELETE FROM {} WHERE rom_id = ?'.format(table),
+                        rom_id
+                    )
+
+                uow.execute(
+                    'DELETE FROM roms WHERE id = ?',
+                    rom_id
+                )
+
+            for metadata_id in metadata_ids:
+                owners = uow.execute(
+                    'SELECT 1 FROM roms WHERE metadata_id = ? '
+                    'LIMIT 1',
+                    metadata_id
+                ).fetchone()
+
+                if owners:
+                    continue
+
+                # Preserve metadata referenced by other objects.
+                other_owners = uow.execute(
+                    'SELECT 1 FROM romcollections '
+                    'WHERE metadata_id = ? LIMIT 1',
+                    metadata_id
+                ).fetchone()
+
+                if other_owners:
+                    continue
+
+                other_owners = uow.execute(
+                    'SELECT 1 FROM categories '
+                    'WHERE metadata_id = ? LIMIT 1',
+                    metadata_id
+                ).fetchone()
+
+                if other_owners:
+                    continue
+
+                uow.execute(
+                    'DELETE FROM metadata_assetmappings '
+                    'WHERE metadata_id = ?',
+                    metadata_id
+                )
+                uow.execute(
+                    'DELETE FROM metatags WHERE metadata_id = ?',
+                    metadata_id
+                )
+                uow.execute(
+                    'DELETE FROM metadata WHERE id = ?',
+                    metadata_id
+                )
+
+            logger.info(
+                'DELETE_SOURCE: Removed %d ROM(s) from "%s".',
+                rom_count, source_name
+            )
+
+        # Source-specific associations are not shared.
+        uow.execute(
+            'DELETE FROM collection_source_ruleset '
+            'WHERE source_id = ?',
+            source_id
+        )
+        uow.execute(
+            'DELETE FROM source_launchers WHERE source_id = ?',
+            source_id
+        )
+        uow.execute(
+            'DELETE FROM source_assetpaths WHERE source_id = ?',
+            source_id
+        )
+
+        repository.delete_source(source_id)
         uow.commit()
-        AppMediator.async_cmd('RENDER_SOURCES_VIEW')
-        
+
+    logger.info(
+        'DELETE_SOURCE: Deleted "%s" using mode %s.',
+        source_name, choice
+    )
+
     kodi.notify(kodi.translate(41170).format(source_name))
+    AppMediator.async_cmd('RENDER_SOURCES_VIEW')
+    AppMediator.async_cmd('RENDER_UNASSIGNED_ROMS_VIEW')
+
+    # Skip stale collection references left by older database records.
+    # Do not modify the memberships themselves.
+    refresh_uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
+    with refresh_uow:
+        existing_collection_ids = {
+            row['id']
+            for row in refresh_uow.execute(
+                'SELECT id FROM romcollections'
+            ).fetchall()
+        }
+
     for collection_id in collection_ids:
-        AppMediator.async_cmd('RENDER_ROMCOLLECTION_VIEW', {'romcollection_id': collection_id})
+        if collection_id not in existing_collection_ids:
+            logger.warning(
+                'DELETE_SOURCE: Skipping missing collection %s',
+                collection_id
+            )
+            continue
+
+        AppMediator.async_cmd(
+            'RENDER_ROMCOLLECTION_VIEW',
+            {'romcollection_id': collection_id}
+        )
+
     AppMediator.async_cmd('CLEANUP_VIEWS')
 
 
@@ -482,135 +746,24 @@ def cmd_set_roms_asset_dirs(args):
 
 @AppMediator.register('REMOVE_DEAD_ROMS')
 def cmd_remove_dead_roms(args):
-    source_id: str = args['source_id'] if 'source_id' in args else None
+    """Check one source using protected dead ROM removal."""
 
-    if source_id is None:
-        logger.warning('cmd_remove_dead_roms(): No source id supplied.')
+    from resources.lib.dead_rom_dialogs import (
+        run_dead_rom_removal,
+    )
+
+    source_id = args.get("source_id")
+
+    if not isinstance(source_id, str) or not source_id.strip():
+        logger.warning(
+            "REMOVE_DEAD_ROMS: No valid source ID supplied."
+        )
         kodi.notify_warn(kodi.translate(40951))
         return
 
-    uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
-    with uow:
-        source_repository = SourcesRepository(uow)
-        roms_repository = ROMsRepository(uow)
-
-        source = source_repository.find(source_id)
-        if source is None:
-            logger.warning(f'REMOVE_DEAD_ROMS: Source "{source_id}" not found.')
-            return
-
-        confirm_scan = kodi.dialog_yesno(
-            kodi.translate(44111).format(
-                source.get_name()
-            ),
-            kodi.translate(44110)
-        )
-
-        if not confirm_scan:
-            logger.info(
-                f'REMOVE_DEAD_ROMS: Scan cancelled for source "{source.get_name()}".'
-            )
-            return
-        logger.info(
-            f'REMOVE_DEAD_ROMS: Checking source "{source_id}" for missing ROMs'
-        )
-
-        roms = [*roms_repository.find_roms_by_source(source)]
-
-        if len(roms) == 0:
-            kodi.dialog_OK(
-                kodi.translate(44112),
-                kodi.translate(44110)
-            )
-            return
-
-        logger.info(
-            f'REMOVE_DEAD_ROMS: Checking {len(roms)} ROMs in source "{source.get_name()}"'
-        )
-
-        dead_roms = []
-
-        for rom in roms:
-            rom_path = rom.get_scanned_data_element('file')
-
-            if not rom_path:
-                logger.warning(
-                    f'REMOVE_DEAD_ROMS: ROM "{rom.get_name()}" has no scanned file path. Skipping.'
-                )
-                continue
-
-            rom_file = rom.get_scanned_data_element_as_file('file')
-
-            if not rom_file.exists():
-                logger.info(
-                    f'REMOVE_DEAD_ROMS: Missing ROM "{rom.get_name()}" -> "{rom_file.getPath()}"'
-                )
-                dead_roms.append(rom)
-
-        # Nothing missing. Make the result completely unambiguous.
-        if len(dead_roms) == 0:
-            logger.info(
-                f'REMOVE_DEAD_ROMS: Checked {len(roms)} ROM(s); 0 missing; nothing removed.'
-            )
-
-            kodi.dialog_OK(
-                kodi.translate(44113).format(
-                    len(roms)
-                ),
-                kodi.translate(44110)
-            )
-            return
-
-        # Missing ROMs were found. Confirm before deleting anything.
-        confirm_remove = kodi.dialog_yesno(
-            kodi.translate(44114).format(
-                len(roms),
-                len(dead_roms)
-            ),
-            kodi.translate(44110)
-        )
-
-        if not confirm_remove:
-            logger.info(
-                f'REMOVE_DEAD_ROMS: Found {len(dead_roms)} missing ROM(s); '
-                f'user cancelled removal.'
-            )
-            return
-
-        collection_ids = source_repository.find_romcollection_ids_by_source(source_id)
-
-        for rom in dead_roms:
-            logger.info(
-                f'REMOVE_DEAD_ROMS: Removing "{rom.get_name()}" ({rom.get_id()})'
-            )
-            roms_repository.delete_rom(rom.get_id())
-
-        uow.commit()
-
-    logger.info(
-        f'REMOVE_DEAD_ROMS: Removed {len(dead_roms)} missing ROM(s) '
-        f'from source "{source.get_name()}"'
+    return run_dead_rom_removal(
+        [("source", source_id)]
     )
-
-    kodi.notify(
-        kodi.translate(44115).format(
-            len(dead_roms),
-            source.get_name()
-        )
-    )
-
-    AppMediator.async_cmd(
-        'RENDER_SOURCE_VIEW',
-        {'source_id': source_id}
-    )
-
-    for collection_id in collection_ids:
-        AppMediator.async_cmd(
-            'RENDER_ROMCOLLECTION_VIEW',
-            {'romcollection_id': collection_id}
-        )
-
-    AppMediator.async_cmd('RENDER_VCATEGORY_VIEWS')
 
 
 @AppMediator.register('EXPORT_ROMS')
@@ -667,18 +820,87 @@ def cmd_clear_source_roms(args):
 # -------------------------------------------------------------------------------------------------
 @AppMediator.register('SCAN_ROMS')
 def cmd_execute_rom_scanner(args):
-    source_id: str = args['source_id'] if 'source_id' in args else None
+    source_id = args.get('source_id')
+    scan_operation_id = args.get('scan_operation_id')
+    prefix = collection_scan_queue.PREFIX
 
-    uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
-    with uow:
-        sources_repository = SourcesRepository(uow)
-        source = sources_repository.find(source_id)
+    with globals.collection_scan_lock:
+        if scan_operation_id is not None:
+            try:
+                queue = collection_scan_queue.decode_queue(
+                    kodi.get_windowprop(prefix + 'SourceQueue')
+                )
 
-    logger.info(f'SCAN_ROMS: scanner for source "{source.get_name()}"')
-    kodi.notify(kodi.translate(40980))
-    kodi.run_script(
-        source.addon.get_addon_id(),
-        source.get_scan_command())
+                if (
+                    not scan_operation_id
+                    or kodi.get_windowprop(prefix + 'OperationID')
+                        != scan_operation_id
+                    or queue[0] != source_id
+                ):
+                    raise ValueError('Stale scanner dispatch.')
+
+            except (TypeError, ValueError):
+                logger.warning(
+                    'SCAN_ROMS: Stale or invalid scanner dispatch rejected.'
+                )
+                return False
+
+        elif collection_scan_queue.has_active_update(
+            kodi.get_windowprop
+        ):
+            logger.warning(
+                'SCAN_ROMS: Standalone scanner blocked during library update.'
+            )
+            kodi.notify_warn(
+                'A ROM library update is already in progress.'
+            )
+            return False
+
+        try:
+            uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
+
+            with uow:
+                sources_repository = SourcesRepository(uow)
+                source = sources_repository.find(source_id)
+
+            if source is None:
+                raise ValueError('Scanner source no longer exists.')
+
+            logger.info(
+                f'SCAN_ROMS: scanner for source "{source.get_name()}"'
+            )
+
+            kodi.notify(kodi.translate(40980))
+
+            kodi.run_script(
+                source.addon.get_addon_id(),
+                source.get_scan_command(
+                    scan_operation_id=scan_operation_id
+                )
+            )
+
+            return True
+
+        except Exception:
+            logger.exception(
+                'SCAN_ROMS: Scanner launch failed for source %s.',
+                source_id
+            )
+
+            if (
+                scan_operation_id is not None
+                and kodi.get_windowprop(prefix + 'OperationID')
+                    == scan_operation_id
+            ):
+                kodi.clear_windowprops(
+                    list(collection_scan_queue.ALL_MARKERS),
+                    prefix=prefix
+                )
+
+            kodi.notify_warn(
+                'ROM scanner could not be started.'
+            )
+            return False
 
 
 def _get_name_from_platform(input, item_key, entity_data):

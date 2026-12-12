@@ -373,9 +373,36 @@ class UnitOfWork(object):
         self.close_session()
         return db_version
 
+    def _database_maintenance_guard(self):
+        """Use the recovery lock beside the translated database."""
+        from pathlib import Path
+
+        from resources.lib.bulk_scrape_maintenance import (
+            database_maintenance_guard,
+        )
+
+        database_path = Path(
+            self._db_path.getPathTranslated()
+        )
+
+        if not database_path.is_absolute():
+            raise ValueError(
+                "Database maintenance requires an absolute path."
+            )
+
+        return database_maintenance_guard(
+            database_path.parent
+        )
+
     def create_empty_database(self, schema_file_path: io.FileName):
+        with self._database_maintenance_guard():
+            return self._create_empty_database_unlocked(
+                schema_file_path
+            )
+
+    def _create_empty_database_unlocked(self, schema_file_path: io.FileName):
         self.open_session()
-        
+
         sql_statements = schema_file_path.loadFileToStr()
         self.execute_script(sql_statements)
         self.conn.execute("INSERT INTO akl_version VALUES(?, ?)", [globals.addon_id, globals.addon_version])
@@ -384,73 +411,75 @@ class UnitOfWork(object):
         self.close_session()
         
     def reset_database(self, schema_file_path: io.FileName):
-        if self._db_path.exists():
-            self._db_path.unlink()
-        
-        # cleanup collection json files
-        if globals.g_PATHS.VIEWS_DIR.exists():
-            collection_files = globals.g_PATHS.VIEWS_DIR.scanFilesInPath("view_*.json")
-            for collection_file in collection_files:
-                collection_file.unlink()
-                
-        # cleanup root file
-        if globals.g_PATHS.ROOT_PATH.exists():
-            globals.g_PATHS.ROOT_PATH.unlink()
-            
-        self.create_empty_database(schema_file_path)
+        with self._database_maintenance_guard():
+            if self._db_path.exists():
+                self._db_path.unlink()
+
+            # cleanup collection json files
+            if globals.g_PATHS.VIEWS_DIR.exists():
+                collection_files = globals.g_PATHS.VIEWS_DIR.scanFilesInPath("view_*.json")
+                for collection_file in collection_files:
+                    collection_file.unlink()
+
+            # cleanup root file
+            if globals.g_PATHS.ROOT_PATH.exists():
+                globals.g_PATHS.ROOT_PATH.unlink()
+
+            self._create_empty_database_unlocked(schema_file_path)
 
     def migrate_database(self, migration_files: typing.List[io.FileName], new_db_version, skip_scripts_execution=False):
-        if not skip_scripts_execution:
-            # make copy of existing database file to execute migration on.
-            temp_filepath = self._db_path.changeExtension(f".{new_db_version}.db")
-            backup_filepath = self._db_path.changeExtension(".db.bak")
-            if temp_filepath.exists():
-                temp_filepath.unlink()
+        with self._database_maintenance_guard():
+            if not skip_scripts_execution:
+                # make copy of existing database file to execute migration on.
+                temp_filepath = self._db_path.changeExtension(f".{new_db_version}.db")
+                backup_filepath = self._db_path.changeExtension(".db.bak")
+                if temp_filepath.exists():
+                    temp_filepath.unlink()
+                else:
+                    if backup_filepath.exists():
+                        backup_filepath.unlink()
+                    self._db_path.copy(backup_filepath)
+                self._db_path.copy(temp_filepath)
             else:
-                if backup_filepath.exists():
-                    backup_filepath.unlink()
-                self._db_path.copy(backup_filepath)
-            self._db_path.copy(temp_filepath)
-        else:
-            temp_filepath = self._db_path
-            
-        check_version = LooseVersion("1.3.99")
-        any_failed = False
-        for migration_file in migration_files:
-            self.logger.info(f'Executing migration script: {migration_file.getPath()}')
-            file_version = self.get_version_from_migration_file(migration_file)
-            sql_statements = migration_file.loadFileToStr()
-            failed = False
+                temp_filepath = self._db_path
 
-            self.open_session(temp_filepath)
-            try:
-                if not skip_scripts_execution:
-                    self.execute_script(sql_statements)
-                self.commit()
-            except Exception:
-                self.logger.exception(f"Failure with database migration '{migration_file.getBase()}'")
-                kodi.notify_error(kodi.translate(40954))
-                failed = True
-                any_failed = True
-                self.rollback()
-            finally:
-                self.close_session()
+            check_version = LooseVersion("1.3.99")
+            any_failed = False
+            for migration_file in migration_files:
+                self.logger.info(f'Executing migration script: {migration_file.getPath()}')
+                file_version = self.get_version_from_migration_file(migration_file)
+                sql_statements = migration_file.loadFileToStr()
+                failed = False
 
-            if file_version > check_version:
-                self.execute_single_session(temp_filepath, qry.AKL_INSERT_MIGRATION, [
-                    migration_file.getBase(), str(new_db_version),
-                    datetime.datetime.now(), not failed])
+                self.open_session(temp_filepath)
+                try:
+                    if not skip_scripts_execution:
+                        self.execute_script(sql_statements)
+                    self.commit()
+                except Exception:
+                    self.logger.exception(f"Failure with database migration '{migration_file.getBase()}'")
+                    kodi.notify_error(kodi.translate(40954))
+                    failed = True
+                    any_failed = True
+                    self.rollback()
+                finally:
+                    self.close_session()
 
-        self.logger.info(f'Updating database schema version of app {globals.addon_id} to {new_db_version}')
-        self.execute_single_session(temp_filepath, qry.AKL_UPDATE_VERSION, [
-            str(new_db_version), globals.addon_id])
+                if file_version > check_version:
+                    self.execute_single_session(temp_filepath, qry.AKL_INSERT_MIGRATION, [
+                        migration_file.getBase(), str(new_db_version),
+                        datetime.datetime.now(), not failed])
 
-        # restore file after migrations
-        if not skip_scripts_execution:
-            self._db_path.unlink()
-            temp_filepath.copy(self._db_path)
-            if not any_failed:
-                temp_filepath.unlink()
+            self.logger.info(f'Updating database schema version of app {globals.addon_id} to {new_db_version}')
+            self.execute_single_session(temp_filepath, qry.AKL_UPDATE_VERSION, [
+                str(new_db_version), globals.addon_id])
+
+            # restore file after migrations
+            if not skip_scripts_execution:
+                self._db_path.unlink()
+                temp_filepath.copy(self._db_path)
+                if not any_failed:
+                    temp_filepath.unlink()
 
     def get_migrations_history(self):
         self.open_session()
@@ -484,12 +513,150 @@ class UnitOfWork(object):
             return LooseVersion(file.getBaseNoExt())
         return LooseVersion(file.getBaseNoExt().split("_")[0])
 
+    def _close_verified_connection(self, connection):
+        """Retain the connection until actual closure is verified."""
+
+        self.connection_closure_confirmed = False
+        self._unclosed_connection = connection
+
+        first_error = None
+
+        for attempt in range(2):
+            try:
+                connection.close()
+
+            except BaseException as exc:
+                if (
+                    first_error is None
+                    or (
+                        isinstance(first_error, Exception)
+                        and not isinstance(exc, Exception)
+                    )
+                ):
+                    first_error = exc
+
+            closed = False
+
+            try:
+                probe = connection.execute("SELECT 1")
+
+            except sqlite3.ProgrammingError as exc:
+                closed = "closed database" in str(exc).lower()
+
+            except BaseException as exc:
+                if (
+                    first_error is None
+                    or (
+                        isinstance(first_error, Exception)
+                        and not isinstance(exc, Exception)
+                    )
+                ):
+                    first_error = exc
+
+            else:
+                try:
+                    probe.close()
+
+                except BaseException as exc:
+                    if (
+                        first_error is None
+                        or (
+                            isinstance(first_error, Exception)
+                            and not isinstance(exc, Exception)
+                        )
+                    ):
+                        first_error = exc
+
+            if closed:
+                self.connection_closure_confirmed = True
+                self._unclosed_connection = None
+
+                if first_error is not None:
+                    raise first_error
+
+                return
+
+            if first_error is None:
+                first_error = RuntimeError(
+                    "Database connection closure is unconfirmed."
+                )
+
+        # Never discard the retained connection on failure.
+        if not isinstance(first_error, Exception):
+            raise first_error
+
+        raise RuntimeError(
+            "Database connection closure is unconfirmed."
+        ) from first_error
+
     def open_session(self, db_path: io.FileName = None):
+        if getattr(self, "_unclosed_connection", None) is not None:
+            raise RuntimeError(
+                "Previous database connection closure is unconfirmed."
+            )
+
         if db_path is None:
             db_path = self._db_path
-        self.conn = sqlite3.connect(db_path.getPathTranslated())
-        self.conn.row_factory = UnitOfWork.dict_factory
-        self.cursor = self.conn.cursor()
+
+        self._commit = False
+        self.connection_closure_confirmed = True
+
+        connection = None
+        cursor = None
+
+        try:
+            connection = sqlite3.connect(
+                db_path.getPathTranslated()
+            )
+
+            self.connection_closure_confirmed = False
+            self._unclosed_connection = connection
+
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.row_factory = UnitOfWork.dict_factory
+
+            cursor = connection.cursor()
+
+        except BaseException as operation_error:
+            try:
+                try:
+                    if cursor is not None:
+                        cursor.close()
+
+                finally:
+                    if connection is not None:
+                        self._close_verified_connection(
+                            connection
+                        )
+
+            except BaseException as cleanup_error:
+                if not isinstance(operation_error, Exception):
+                    raise operation_error from cleanup_error
+
+                if not isinstance(cleanup_error, Exception):
+                    raise cleanup_error from operation_error
+
+                raise operation_error from cleanup_error
+
+            raise
+
+        self.conn = connection
+        self.cursor = cursor
+
+    def begin_immediate(self):
+        """Reserve SQLite write access before reading mutable records.
+
+        Intended for caller-managed operations that require consistent
+        reads and writes within one transaction. Existing sessions do
+        not acquire this reservation automatically.
+        """
+        if self._commit:
+            raise RuntimeError("Commit already requested for this session")
+
+        if self.conn.in_transaction:
+            raise RuntimeError("Database transaction already active")
+
+        self.execute("BEGIN IMMEDIATE")
 
     def commit(self):
         self._commit = True
@@ -499,11 +666,18 @@ class UnitOfWork(object):
         self.conn.rollback()
 
     def close_session(self):
-        if self._commit:
-            self.conn.commit()
+        try:
+            if self._commit:
+                self.conn.commit()
+        finally:
+            self._commit = False
 
-        self.cursor.close()
-        self.conn.close()
+            try:
+                self.cursor.close()
+            finally:
+                self._close_verified_connection(
+                    self.conn
+                )
 
     def execute(self, sql, *args) -> Cursor:
         if self.VERBOSE:
@@ -541,9 +715,14 @@ class UnitOfWork(object):
 
     def __exit__(self, type, value, traceback):
         if type is not None:
-            # errors raised
+            # Never commit pending changes when the scope fails.
             self.logger.error("type: %s value: %s", type, value)
-        self.close_session()
+            try:
+                self.rollback()
+            finally:
+                self.close_session()
+        else:
+            self.close_session()
 
     def dict_factory(cursor, row):
         d = {}
@@ -1379,6 +1558,9 @@ class ROMsRepository(object):
                 assets_result_set = self._uow.result_set()
                     
             asset_paths_result_set = []
+            if vcollection.get_id() == 'unassigned_roms':
+                self._uow.execute(qry.SELECT_UNASSIGNED_ROM_ASSETPATHS)
+                asset_paths_result_set = self._uow.result_set()
             asset_mappings_result_set = []
             scanned_data_result_set = []
             tags_data_set = {}
@@ -1549,6 +1731,633 @@ class ROMsRepository(object):
         self._update_scanned_data(rom_obj.get_id(), rom_obj.scanned_data)
         self._update_launchers(rom_obj.get_id(), rom_obj.get_launchers())
 
+    def update_scraped_rom_metadata(self, original_rom: ROM, merged_rom: ROM) -> bool:
+        """Persist approved scalar scraper metadata only.
+
+        Both ROM objects must represent the same existing database ROM.
+        The caller owns the transaction and is responsible for applying
+        the approved metadata selection and overwrite policy.
+        """
+        rom_id = original_rom.get_id()
+        metadata_id = original_rom.get_custom_attribute('metadata_id')
+
+        if not rom_id or not metadata_id:
+            raise ValueError("Restricted scraper writer requires an existing ROM")
+
+        if merged_rom.get_id() != rom_id:
+            raise ValueError("Restricted scraper writer ROM ID mismatch")
+
+        if merged_rom.get_custom_attribute('metadata_id') != metadata_id:
+            raise ValueError("Restricted scraper writer metadata ID mismatch")
+
+        def metadata_values(rom):
+            return (
+                rom.get_releaseyear(),
+                rom.get_genre(),
+                rom.get_developer(),
+                rom.get_rating(),
+                rom.get_plot(),
+            )
+
+        def rom_values(rom):
+            return (
+                rom.get_name(),
+                rom.get_number_of_players(),
+                rom.get_number_of_players_online(),
+                rom.get_esrb_rating(),
+                rom.get_pegi_rating(),
+            )
+
+        original_metadata = metadata_values(original_rom)
+        merged_metadata = metadata_values(merged_rom)
+
+        def normalize_release_year(value):
+            # SQLite stores release years with TEXT affinity.
+            # Normalize scraper integers before comparison and SQL.
+            if value is None or isinstance(value, str):
+                return value
+            if type(value) is int:
+                return str(value)
+            raise ValueError("Invalid scraped ROM release year")
+
+        merged_metadata = (
+            normalize_release_year(merged_metadata[0]),
+            *merged_metadata[1:],
+        )
+
+        def normalize_player_count(value):
+            if type(value) is int:
+                count = value
+            elif isinstance(value, str) and value.strip().isdecimal():
+                count = int(value.strip())
+            else:
+                raise ValueError("Invalid scraped ROM player count")
+
+            if count < 0 or count > 9223372036854775807:
+                raise ValueError("Invalid scraped ROM player count")
+
+            return count
+
+        original_fields = rom_values(original_rom)
+        merged_fields = rom_values(merged_rom)
+
+        merged_fields = (
+            merged_fields[0],
+            normalize_player_count(merged_fields[1]),
+            normalize_player_count(merged_fields[2]),
+            merged_fields[3],
+            merged_fields[4],
+        )
+
+        metadata_changed = original_metadata != merged_metadata
+        fields_changed = original_fields != merged_fields
+
+        if not metadata_changed and not fields_changed:
+            return False
+
+        def verify_metadata_ownership():
+            self._uow.execute(
+                qry.SELECT_SCRAPED_ROM_METADATA_OWNERSHIP,
+                metadata_id,
+                rom_id
+            )
+
+            ownership = list(self._uow.result_set())
+
+            if (
+                len(ownership) != 1
+                or ownership[0]['metadata_id'] != metadata_id
+            ):
+                raise ValueError("Metadata is not exclusively owned by the ROM")
+
+        def retrieve_current_rom():
+            current_rom = self.find_rom(rom_id)
+
+            if current_rom is None:
+                raise ValueError("ROM no longer exists")
+
+            if current_rom.get_id() != rom_id:
+                raise ValueError("Retrieved ROM ID mismatch")
+
+            if current_rom.get_custom_attribute('metadata_id') != metadata_id:
+                raise ValueError("Retrieved ROM metadata ID mismatch")
+
+            return current_rom
+
+        verify_metadata_ownership()
+
+        current_rom = retrieve_current_rom()
+
+        if metadata_values(current_rom) != original_metadata:
+            raise ValueError("ROM metadata changed during preparation")
+
+        if rom_values(current_rom) != original_fields:
+            raise ValueError("ROM scalar fields changed during preparation")
+
+        if metadata_changed:
+            self._uow.execute(
+                qry.UPDATE_SCRAPED_ROM_METADATA,
+                *merged_metadata,
+                metadata_id
+            )
+
+        if fields_changed:
+            self._uow.execute(
+                qry.UPDATE_SCRAPED_ROM_FIELDS,
+                *merged_fields,
+                rom_id
+            )
+
+        verify_metadata_ownership()
+
+        persisted_rom = retrieve_current_rom()
+
+        if metadata_values(persisted_rom) != merged_metadata:
+            raise ValueError("Restricted metadata update could not be verified")
+
+        if rom_values(persisted_rom) != merged_fields:
+            raise ValueError("Restricted ROM field update could not be verified")
+
+        return True
+
+
+    def update_scraped_rom_assets(
+            self,
+            original_rom: ROM,
+            merged_rom: ROM,
+            assets_to_update,
+            overwrite_existing_assets=False) -> bool:
+        """Persist selected scraper artwork without changing ownership.
+
+        Both ROM objects must originate from the same freshly retrieved
+        database ROM. The caller owns the transaction.
+        """
+        rom_id = original_rom.get_id()
+        metadata_id = original_rom.get_custom_attribute('metadata_id')
+
+        if not rom_id or not metadata_id:
+            raise ValueError("Restricted artwork writer requires an existing ROM")
+
+        if merged_rom.get_id() != rom_id:
+            raise ValueError("Restricted artwork writer ROM ID mismatch")
+
+        if merged_rom.get_custom_attribute('metadata_id') != metadata_id:
+            raise ValueError("Restricted artwork writer metadata ID mismatch")
+
+        if not isinstance(overwrite_existing_assets, bool):
+            raise ValueError("Invalid artwork overwrite setting")
+
+        if not isinstance(assets_to_update, (list, tuple, set, frozenset)):
+            raise ValueError("Invalid selected artwork types")
+
+        selected_types = []
+        seen_types = set()
+
+        for asset_type in assets_to_update:
+            if not isinstance(asset_type, str) or not asset_type.strip():
+                raise ValueError("Invalid selected artwork type")
+
+            if asset_type not in seen_types:
+                selected_types.append(asset_type)
+                seen_types.add(asset_type)
+
+        pending_updates = []
+        pending_inserts = []
+        ownership_verified = False
+
+        def verify_metadata_ownership():
+            self._uow.execute(
+                qry.SELECT_SCRAPED_ROM_METADATA_OWNERSHIP,
+                metadata_id,
+                rom_id
+            )
+
+            ownership = list(self._uow.result_set())
+
+            if (
+                len(ownership) != 1
+                or ownership[0]['metadata_id'] != metadata_id
+            ):
+                raise ValueError("Metadata is not exclusively owned by the ROM")
+
+        def retrieve_artwork_inventory(asset_type):
+            self._uow.execute(
+                qry.SELECT_SCRAPED_ROM_ASSETS_BY_TYPE,
+                rom_id,
+                asset_type
+            )
+
+            rows = list(self._uow.result_set())
+
+            if len(rows) > 1:
+                raise ValueError("Ambiguous existing ROM artwork inventory")
+
+            for row in rows:
+                if (
+                    row['rom_id'] != rom_id
+                    or row['asset_type'] != asset_type
+                    or not row['id']
+                ):
+                    raise ValueError("Unexpected ROM artwork inventory")
+
+            return rows
+
+        def validate_original_artwork(asset_type, original_asset):
+            nonlocal ownership_verified
+
+            if not ownership_verified:
+                verify_metadata_ownership()
+                ownership_verified = True
+
+            rows = retrieve_artwork_inventory(asset_type)
+
+            if original_asset is None or not original_asset.get_id():
+                if rows:
+                    raise ValueError("Artwork added during preparation")
+
+                return
+
+            if len(rows) != 1:
+                raise ValueError("Artwork removed during preparation")
+
+            row = rows[0]
+
+            if row['id'] != original_asset.get_id():
+                raise ValueError("Artwork replaced during preparation")
+
+            if row['filepath'] != original_asset.get_path():
+                raise ValueError("Artwork path changed during preparation")
+
+        # Validate all selected changes before performing any writes.
+        for asset_type in selected_types:
+            original_asset = original_rom.get_asset(asset_type)
+            merged_asset = merged_rom.get_asset(asset_type)
+
+            if merged_asset is None:
+                continue
+
+            new_path = merged_asset.get_path()
+
+            if new_path is None or new_path == '':
+                continue
+
+            if not isinstance(new_path, str):
+                raise ValueError("Invalid scraper artwork path")
+
+            if not new_path.strip():
+                continue
+
+            if merged_asset.get_asset_info_id() != asset_type:
+                raise ValueError("Merged artwork type mismatch")
+
+            if original_asset is None:
+                if merged_asset.get_id():
+                    raise ValueError("New artwork contains an unexpected asset ID")
+
+                validate_original_artwork(asset_type, original_asset)
+                pending_inserts.append(merged_asset)
+                continue
+
+            if original_asset.get_asset_info_id() != asset_type:
+                raise ValueError("Original artwork type mismatch")
+
+            old_path = original_asset.get_path()
+
+            if old_path == new_path:
+                continue
+
+            if old_path and not overwrite_existing_assets:
+                continue
+
+            original_asset_id = original_asset.get_id()
+            merged_asset_id = merged_asset.get_id()
+
+            if original_asset_id != merged_asset_id:
+                raise ValueError("Restricted artwork writer asset ID mismatch")
+
+            if not original_asset_id:
+                validate_original_artwork(asset_type, original_asset)
+                pending_inserts.append(merged_asset)
+                continue
+
+            validate_original_artwork(asset_type, original_asset)
+
+            self._uow.execute(
+                qry.SELECT_SCRAPED_ROM_ASSET_OWNERSHIP,
+                original_asset_id,
+                asset_type,
+                rom_id
+            )
+
+            ownership = list(self._uow.result_set())
+
+            if len(ownership) != 1:
+                raise ValueError("Artwork is not exclusively owned by the ROM")
+
+            owned_asset = ownership[0]
+
+            if (
+                owned_asset['id'] != original_asset_id
+                or owned_asset['asset_type'] != asset_type
+                or owned_asset['filepath'] != old_path
+            ):
+                raise ValueError("Existing artwork changed during preparation")
+
+            pending_updates.append(
+                (new_path, original_asset_id, asset_type)
+            )
+
+        for new_path, asset_id, asset_type in pending_updates:
+            self._uow.execute(
+                qry.UPDATE_SCRAPED_ROM_ASSET,
+                new_path,
+                asset_id,
+                asset_type,
+                rom_id
+            )
+
+            # Confirm the restricted update actually took effect.
+            self._uow.execute(
+                qry.SELECT_SCRAPED_ROM_ASSET_OWNERSHIP,
+                asset_id,
+                asset_type,
+                rom_id
+            )
+
+            ownership = list(self._uow.result_set())
+
+            if (
+                len(ownership) != 1
+                or ownership[0]['id'] != asset_id
+                or ownership[0]['asset_type'] != asset_type
+                or ownership[0]['filepath'] != new_path
+            ):
+                raise ValueError("Restricted artwork update could not be verified")
+
+        for asset in pending_inserts:
+            asset_type = asset.get_asset_info_id()
+            new_path = asset.get_path()
+
+            if retrieve_artwork_inventory(asset_type):
+                raise ValueError("Artwork already exists before insertion")
+
+            self._insert_asset(asset, original_rom)
+
+            rows = retrieve_artwork_inventory(asset_type)
+
+            if len(rows) != 1:
+                raise ValueError("Restricted artwork insertion could not be verified")
+
+            inserted = rows[0]
+
+            if inserted['filepath'] != new_path:
+                raise ValueError("Inserted artwork path mismatch")
+
+            self._uow.execute(
+                qry.SELECT_SCRAPED_ROM_ASSET_OWNERSHIP,
+                inserted['id'],
+                asset_type,
+                rom_id
+            )
+
+            ownership = list(self._uow.result_set())
+
+            if (
+                len(ownership) != 1
+                or ownership[0]['id'] != inserted['id']
+                or ownership[0]['asset_type'] != asset_type
+                or ownership[0]['filepath'] != new_path
+            ):
+                raise ValueError("Inserted artwork ownership could not be verified")
+
+        if pending_updates or pending_inserts:
+            verify_metadata_ownership()
+
+            # Recheck updated artwork inventory after all writes.
+            for new_path, asset_id, asset_type in pending_updates:
+                rows = retrieve_artwork_inventory(asset_type)
+
+                if (
+                    len(rows) != 1
+                    or rows[0]['id'] != asset_id
+                    or rows[0]['filepath'] != new_path
+                ):
+                    raise ValueError("Final artwork inventory could not be verified")
+
+            return True
+
+        return False
+
+
+    def update_scraped_rom_tags(
+            self,
+            original_rom: ROM,
+            merged_rom: ROM,
+            tags_selected: bool) -> bool:
+        """Add selected scraper tags without replacing existing tags.
+
+        Both ROM objects must originate from the same freshly retrieved
+        database ROM. Tag IDs are resolved from the database rather than
+        trusted from scraper results. The caller owns the transaction.
+        """
+        rom_id = original_rom.get_id()
+        metadata_id = original_rom.get_custom_attribute('metadata_id')
+
+        if not rom_id or not metadata_id:
+            raise ValueError("Restricted tag writer requires an existing ROM")
+
+        if merged_rom.get_id() != rom_id:
+            raise ValueError("Restricted tag writer ROM ID mismatch")
+
+        if merged_rom.get_custom_attribute('metadata_id') != metadata_id:
+            raise ValueError("Restricted tag writer metadata ID mismatch")
+
+        if not isinstance(tags_selected, bool):
+            raise ValueError("Invalid scraper tag selection setting")
+
+        if not tags_selected:
+            return False
+
+        original_tags = set(original_rom.get_tags())
+        merged_tags = merged_rom.get_tags()
+
+        pending_tags = []
+        seen_tags = set()
+
+        # Validate all proposed tag names before performing database writes.
+        for tag_name in merged_tags:
+            if tag_name is None:
+                continue
+
+            if not isinstance(tag_name, str):
+                raise ValueError("Invalid scraper tag name")
+
+            if not tag_name.strip():
+                continue
+
+            if tag_name in original_tags or tag_name in seen_tags:
+                continue
+
+            pending_tags.append(tag_name)
+            seen_tags.add(tag_name)
+
+        if not pending_tags:
+            return False
+
+        def verify_metadata_ownership():
+            self._uow.execute(
+                qry.SELECT_SCRAPED_ROM_METADATA_OWNERSHIP,
+                metadata_id,
+                rom_id
+            )
+
+            ownership = list(self._uow.result_set())
+
+            if (
+                len(ownership) != 1
+                or ownership[0]['metadata_id'] != metadata_id
+            ):
+                raise ValueError("Metadata is not exclusively owned by the ROM")
+
+        verify_metadata_ownership()
+
+        # Retrieve current associations instead of trusting the merged ROM.
+        self._uow.execute(qry.SELECT_ROM_TAGS, rom_id)
+        current_rows = list(self._uow.result_set())
+
+        current_tags = set()
+
+        for row in current_rows:
+            if row['rom_id'] != rom_id:
+                raise ValueError("Unexpected ROM tag association")
+
+            current_tags.add(row['tag'])
+
+        pending_tags = [
+            tag_name for tag_name in pending_tags
+            if tag_name not in current_tags
+        ]
+
+        if not pending_tags:
+            return False
+
+        # Resolve existing library-wide tag names and IDs.
+        self._uow.execute(qry.SELECT_TAGS)
+        library_rows = list(self._uow.result_set())
+
+        library_tags = {}
+
+        for row in library_rows:
+            tag_name = row['tag']
+            tag_id = row['id']
+
+            if tag_name not in seen_tags:
+                continue
+
+            if not tag_id:
+                raise ValueError("Existing library tag has an invalid ID")
+
+            if (
+                tag_name in library_tags
+                and library_tags[tag_name] != tag_id
+            ):
+                raise ValueError("Ambiguous existing library tag name")
+
+            library_tags[tag_name] = tag_id
+
+        expected_associations = {}
+
+        for tag_name in pending_tags:
+            tag_id = library_tags.get(tag_name)
+
+            if tag_id is None:
+                tag_id = self.insert_tag(tag_name)
+
+                if not tag_id:
+                    raise ValueError("New library tag has an invalid ID")
+
+                library_tags[tag_name] = tag_id
+
+            self._uow.execute(
+                qry.ADD_SCRAPED_ROM_TAG,
+                metadata_id,
+                rom_id,
+                tag_id
+            )
+
+            expected_associations[tag_name] = tag_id
+
+        # Verify ownership and every new association before returning.
+        verify_metadata_ownership()
+
+        self._uow.execute(qry.SELECT_ROM_TAGS, rom_id)
+        final_rows = list(self._uow.result_set())
+
+        final_associations = set()
+
+        for row in final_rows:
+            if row['rom_id'] != rom_id:
+                raise ValueError("Unexpected ROM tag association")
+
+            final_associations.add((row['tag'], row['id']))
+
+        for tag_name, tag_id in expected_associations.items():
+            if (tag_name, tag_id) not in final_associations:
+                raise ValueError("Restricted tag insertion could not be verified")
+
+        # Existing associations must remain present.
+        for row in current_rows:
+            if (row['tag'], row['id']) not in final_associations:
+                raise ValueError("Existing ROM tag association was lost")
+
+        return True
+
+
+
+    def set_rom_favourite(self, rom_id: str, favourite: bool) -> bool:
+        """Set only the ROM favourite flag and modification timestamp."""
+        if not isinstance(rom_id, str) or not rom_id.strip():
+            raise ValueError("Invalid ROM ID")
+
+        if type(favourite) is not bool:
+            raise ValueError("Invalid favourite status")
+
+        cursor = self._uow.execute(
+            qry.SELECT_ROM_FAVOURITE_STATUS, rom_id
+        )
+        row = cursor.fetchone()
+
+        if row is None:
+            raise ValueError("ROM does not exist")
+
+        current = row["is_favourite"]
+
+        if type(current) is not int or current not in (0, 1):
+            raise ValueError("Invalid stored favourite status")
+
+        desired = int(favourite)
+
+        if current == desired:
+            return False
+
+        cursor = self._uow.execute(
+            qry.UPDATE_ROM_FAVOURITE_STATUS,
+            desired,
+            rom_id
+        )
+
+        if cursor.rowcount != 1:
+            raise RuntimeError("Favourite update affected unexpected rows")
+
+        verified = self._uow.execute(
+            qry.SELECT_ROM_FAVOURITE_STATUS, rom_id
+        ).fetchone()
+
+        if verified is None or verified["is_favourite"] != desired:
+            raise RuntimeError("Favourite status verification failed")
+
+        return True
+
     def update_rom(self, rom_obj: ROM):
         self.logger.info(f"Updating ROM '{rom_obj.get_rom_identifier()}'")
         
@@ -1712,8 +2521,20 @@ class ROMsRepository(object):
                 self._uow.execute(qry.UPDATE_ROM_LAUNCHER, rom_launcher.is_default(), rom_id, rom_launcher.get_id())
      
     def _update_scanned_data(self, rom_id: str, scanned_data: dict):
+        # Preserve source-deletion identity during normal ROM edits.
+        detached_row = self._uow.execute(
+            'SELECT data_value FROM scanned_roms_data '
+            'WHERE rom_id = ? AND data_key = ?',
+            rom_id, 'source_detached'
+        ).fetchone()
+
+        updated_data = dict(scanned_data or {})
+
+        if detached_row is not None and detached_row['data_value'] == '1':
+            updated_data['source_detached'] = '1'
+
         self._uow.execute(qry.DELETE_SCANNED_DATA, rom_id)
-        for key, value in scanned_data.items():
+        for key, value in updated_data.items():
             self._uow.execute(qry.INSERT_ROM_SCANNED_DATA, rom_id, key, value)
 
     def _update_tags(self, tag_data: dict, metadata_id: str):
@@ -1763,6 +2584,9 @@ class ROMsRepository(object):
             if vcollection_id == constants.VCOLLECTION_MOST_PLAYED_ID:
                 return qry.SELECT_MOST_PLAYED_ROMS, qry.SELECT_MOST_PLAYED_ROM_ASSETS
             
+        if vcollection_id == 'unassigned_roms':
+            return qry.SELECT_UNASSIGNED_ROMS, qry.SELECT_UNASSIGNED_ROM_ASSETS
+
         return None, None
               
     def _get_query_by_filter(self, filter: str) -> typing.Tuple[str, str]:
@@ -1856,6 +2680,9 @@ class SourcesRepository(object):
         
         self._uow.execute(qry.SELECT_SOURCE, id)
         result_set = self._uow.single_result()
+
+        if result_set is None:
+            return None
                 
         self._uow.execute(qry.SELECT_SOURCE_ASSET_PATHS, id)
         asset_paths_result_set = self._uow.result_set()
@@ -1894,6 +2721,20 @@ class SourcesRepository(object):
             for asset_paths_data in asset_paths_result_set:
                 asset_paths.append(AssetPath(asset_paths_data))
             
+            yield Source(result_set, addon, asset_paths)
+
+    def find_scan_sources_by_collection(self, romcollection_id) -> typing.Iterator[Source]:
+        self._uow.execute(qry.SELECT_SCAN_SOURCES_BY_ROMCOLLECTION, romcollection_id)
+        result_sets = self._uow.result_set()
+
+        for result_set in result_sets:
+            addon = AklAddon(result_set.copy())
+            self._uow.execute(qry.SELECT_SOURCE_ASSET_PATHS, result_set['id'])
+            asset_paths_result_set = self._uow.result_set()
+            asset_paths = []
+            for asset_paths_data in asset_paths_result_set:
+                asset_paths.append(AssetPath(asset_paths_data))
+
             yield Source(result_set, addon, asset_paths)
 
     def find_romcollection_ids_by_source(self, source_id):

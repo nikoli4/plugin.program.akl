@@ -229,6 +229,11 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif 'query/romcollection/' in api_path:
             obj = 'ROMCollection'
             response_data = self.handle_romcollection_queries(api_path)
+        elif 'query/bulk/roms/' in api_path:
+            obj = 'BulkScrapeSession'
+            response_data = apiqueries.qry_get_bulk_scrape_roms(
+                self.get_params().get('id')
+            )
         elif 'query/source/' in api_path:
             obj = 'Source'
             response_data = self.handle_source_queries(api_path)
@@ -296,6 +301,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         data_string = self.rfile.read(int(self.headers['Content-Length']))
         data = json.loads(data_string)
         
+        if api_path.strip('/') == 'store/bulk/roms/updated':
+            return api_commands.cmd_store_bulk_scraped_roms(data)
+
         if 'store/launcher/' in api_path:
             return api_commands.cmd_set_launcher_args(data)
         if 'store/scanner/' in api_path:
@@ -306,7 +314,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             if '/roms/updated' in api_path:
                 return api_commands.cmd_store_scraped_roms(data)
             if '/roms/dead' in api_path:
-                return api_commands.cmd_remove_roms(data)
+                # Scanner callbacks must never authorize ROM deletion.
+                # Use AKL's explicitly confirmed cleanup commands instead.
+                return False
         if 'store/rom/updated' in api_path:
             return api_commands.cmd_store_scraped_single_rom(data)
         if 'store/system/updated' in api_path:

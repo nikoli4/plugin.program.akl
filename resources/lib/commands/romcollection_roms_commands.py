@@ -20,12 +20,14 @@ from __future__ import division
 import logging
 import collections
 import json
+import uuid
 
 from akl import constants
 from akl.utils import kodi
 
 from resources.lib.commands.mediator import AppMediator
 from resources.lib import globals
+from resources.lib import collection_scan_queue
 from resources.lib.repositories import UnitOfWork, ROMCollectionRepository, ROMsRepository, SourcesRepository
 from resources.lib.domain import g_assetFactory, RuleSet, Rule, ROM, RuleOperator, Source
 
@@ -57,6 +59,11 @@ def cmd_manage_roms(args):
 
     options = collections.OrderedDict()
     options['UPDATE_ROMCOLLECTION'] = kodi.translate(44151)
+    active_collection_id = kodi.get_windowprop(
+        'AKL.UpdateCollection.CollectionID'
+    )
+    if active_collection_id == romcollection_id:
+        options['CANCEL_ROMCOLLECTION_UPDATE'] = 'Cancel Collection Update'
     options['SET_ROMS_DEFAULT_ARTWORK'] = kodi.translate(42044)
     options['IMPORT_ROMS'] = kodi.translate(42082)
     if has_roms:
@@ -78,6 +85,71 @@ def cmd_manage_roms(args):
     logger.debug('ROMCOLLECTION_MANAGE_ROMS: cmd_manage_roms() Selected {}'.format(selected_option))
     AppMediator.sync_cmd(selected_option, args)
 
+
+# --- Explicitly cancel an active collection scan without deleting ROMs ---
+@AppMediator.register('CANCEL_ROMCOLLECTION_UPDATE')
+def cmd_cancel_romcollection_update(args):
+    romcollection_id = args.get('romcollection_id') if args else None
+
+    if not romcollection_id:
+        logger.warning(
+            'CANCEL_ROMCOLLECTION_UPDATE: No collection ID supplied.'
+        )
+        kodi.notify_warn('No ROM collection was selected.')
+        return False
+
+    # A confirmation dialog must not hold the shared scanner lock.
+    active_collection_id = kodi.get_windowprop(
+        'AKL.UpdateCollection.CollectionID'
+    )
+
+    if active_collection_id != romcollection_id:
+        kodi.notify_warn(
+            'This ROM collection does not have an active update.'
+        )
+        return False
+
+    if not kodi.dialog_yesno(
+        'Cancel the current ROM collection update? '
+        'Already imported ROMs will be preserved.'
+    ):
+        return False
+
+    # The callback may have completed while the dialog was open.
+    # Recheck ownership while holding the same lock as the callback.
+    with globals.collection_scan_lock:
+        active_collection_id = kodi.get_windowprop(
+            'AKL.UpdateCollection.CollectionID'
+        )
+
+        if active_collection_id != romcollection_id:
+            kodi.notify_warn(
+                'This ROM collection update is no longer active.'
+            )
+            return False
+
+        kodi.clear_windowprops(
+            [
+                'CollectionID',
+                'SourceQueue',
+                'OperationID'
+            ],
+            prefix='AKL.UpdateCollection.'
+        )
+
+    logger.info(
+        'CANCEL_ROMCOLLECTION_UPDATE: Cancelled update for collection "{}".'.format(
+            romcollection_id
+        )
+    )
+
+    kodi.notify_warn(
+        'ROM collection update cancelled. Existing ROMs were preserved.'
+    )
+
+    return True
+
+
 # --- Scan collection sources and then import newly discovered ROMs by ruleset ---
 @AppMediator.register('UPDATE_ROMCOLLECTION')
 def cmd_update_romcollection(args):
@@ -95,7 +167,7 @@ def cmd_update_romcollection(args):
         # Use AKL's existing collection/source relationship. This is also used
         # by the collection-level ROM scraping workflow.
         sources = list(
-            source_repository.find_sources_by_collection(romcollection_id)
+            source_repository.find_scan_sources_by_collection(romcollection_id)
         )
 
         # Preserve repository order while protecting against duplicate sources.
@@ -120,27 +192,67 @@ def cmd_update_romcollection(args):
             len(source_ids)
         )
     )
+    with globals.collection_scan_lock:
 
-    # The external ROM scanner is asynchronous. Store enough state for
-    # cmd_store_scanned_roms() to continue with the next source when the
-    # current scan completes.
-    kodi.set_windowprop(
-        'AKL.UpdateCollection.CollectionID',
-        romcollection_id
-    )
-    kodi.set_windowprop(
-        'AKL.UpdateCollection.SourceQueue',
-        json.dumps(source_ids)
-    )
+        # Do not replace an existing asynchronous collection scan queue.
+        # Both markers are checked so incomplete legacy state fails closed.
+        active_collection_id = kodi.get_windowprop(
+            'AKL.UpdateCollection.CollectionID'
+        )
+        active_source_queue = kodi.get_windowprop(
+            'AKL.UpdateCollection.SourceQueue'
+        )
+        active_operation_id = kodi.get_windowprop(
+            'AKL.UpdateCollection.OperationID'
+        )
+        active_import_collection_id = kodi.get_windowprop(
+            'AKL.UpdateCollection.ImportCollectionID'
+        )
+        active_import_operation_id = kodi.get_windowprop(
+            'AKL.UpdateCollection.ImportOperationID'
+        )
 
-    # Start the first source. The scanner callback will advance the queue.
-    AppMediator.async_cmd(
-        'SCAN_ROMS',
-        {
-            'source_id': source_ids[0],
-            'force': True
-        }
-    )
+        if collection_scan_queue.has_active_update(
+            kodi.get_windowprop
+        ):
+            logger.warning(
+                'UPDATE_ROMCOLLECTION: Another collection scan is already active. '
+                'Refusing to replace its queue.'
+            )
+            kodi.notify_warn(
+                'A ROM collection update is already in progress.'
+            )
+            return
+
+        # Each source scan receives its own unique operation ID.
+        # The callback handler will validate this ID before writing ROMs.
+        scan_operation_id = uuid.uuid4().hex
+
+        # The external ROM scanner is asynchronous. Store enough state for
+        # cmd_store_scanned_roms() to continue with the next source when the
+        # current scan completes.
+        kodi.set_windowprop(
+            'AKL.UpdateCollection.CollectionID',
+            romcollection_id
+        )
+        kodi.set_windowprop(
+            'AKL.UpdateCollection.SourceQueue',
+            json.dumps(source_ids)
+        )
+        kodi.set_windowprop(
+            'AKL.UpdateCollection.OperationID',
+            scan_operation_id
+        )
+
+        # Start the first source. The scanner callback will advance the queue.
+        AppMediator.async_cmd(
+            'SCAN_ROMS',
+            {
+                'source_id': source_ids[0],
+                'force': True,
+                'scan_operation_id': scan_operation_id
+            }
+        )
 
 
 # --- Choose default ROMs assets/artwork ---
@@ -483,6 +595,30 @@ def cmd_execute_ruleset(args):
     romcollection_id: str = args['romcollection_id'] if 'romcollection_id' in args else None
     ruleset_id: str = args['ruleset_id'] if 'ruleset_id' in args else None
 
+    # Prevent manual imports during an active collection update.
+    # Service commands are serialized, but scanner callbacks run separately.
+    with globals.collection_scan_lock:
+        active_update_markers = (
+            kodi.get_windowprop('AKL.UpdateCollection.CollectionID'),
+            kodi.get_windowprop('AKL.UpdateCollection.SourceQueue'),
+            kodi.get_windowprop('AKL.UpdateCollection.OperationID'),
+            kodi.get_windowprop('AKL.UpdateCollection.ImportCollectionID'),
+            kodi.get_windowprop('AKL.UpdateCollection.ImportOperationID'),
+        )
+        if collection_scan_queue.has_active_update(
+            kodi.get_windowprop
+        ):
+            logger.warning(
+                'EXECUTE_RULESET: Manual import blocked while a collection '
+                'update is active.'
+            )
+            kodi.notify_warn(
+                'A ROM collection update is already in progress. '
+                'Please try the import again after it finishes.'
+            )
+            return False
+
+
     uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
     with uow:
         repository = ROMCollectionRepository(uow)
@@ -527,6 +663,7 @@ def cmd_execute_ruleset(args):
         uow.commit()
 
     AppMediator.async_cmd('RENDER_ROMCOLLECTION_VIEW', {'romcollection_id': romcollection_id})
+    AppMediator.async_cmd('RENDER_UNASSIGNED_ROMS_VIEW')
     kodi.notify(kodi.translate(41183).format(counter))
     AppMediator.sync_cmd('EDIT_IMPORT_RULESET', args)
 
@@ -534,64 +671,227 @@ def cmd_execute_ruleset(args):
 @AppMediator.register('EXECUTE_ALL_RULESETS')
 def cmd_execute_all_rulesets(args):
     romcollection_id: str = args['romcollection_id'] if 'romcollection_id' in args else None
+    import_operation_id = args.get('import_operation_id')
+    bulk_operation_id = args.get('bulk_operation_id')
+    bulk_collection_queue = []
+    import_committed = False
 
-    uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
-    with uow:
-        repository = ROMCollectionRepository(uow)
-        roms_repository = ROMsRepository(uow)
-        src_repository = SourcesRepository(uow)
+    if bulk_operation_id is not None and not import_operation_id:
+        logger.warning('BULK_SCAN_ROMS: Missing import operation ID.')
+        return False
 
-        collection = repository.find_romcollection(romcollection_id)
-        rulesets = [*repository.find_import_rules_by_collection(collection)]
+    # Untracked imports must not overlap a collection update.
+    # Setup Wizard imports remain allowed when no update is active.
+    if import_operation_id is None:
+        with globals.collection_scan_lock:
+            active_update_markers = (
+                kodi.get_windowprop('AKL.UpdateCollection.CollectionID'),
+                kodi.get_windowprop('AKL.UpdateCollection.SourceQueue'),
+                kodi.get_windowprop('AKL.UpdateCollection.OperationID'),
+                kodi.get_windowprop('AKL.UpdateCollection.ImportCollectionID'),
+                kodi.get_windowprop('AKL.UpdateCollection.ImportOperationID'),
+            )
+            if collection_scan_queue.has_active_update(
+                kodi.get_windowprop
+            ):
+                logger.warning(
+                    'EXECUTE_ALL_RULESETS: Untracked import blocked while '
+                    'a collection update is active.'
+                )
+                kodi.notify_warn(
+                    'A ROM collection update is already in progress. '
+                    'Please try the import again after it finishes.'
+                )
+                return False
 
-        if not rulesets:
-            kodi.notify_warn(kodi.translate(41191))
-            return
 
-        roms_in_collection = roms_repository.find_roms_by_romcollection(collection)
-        collection_rom_ids = [rom.get_id() for rom in roms_in_collection]
+    # Only collection-update imports carry an operation ID.
+    # Reject stale or mismatched tracked imports before opening the database.
+    if import_operation_id is not None:
+        with globals.collection_scan_lock:
+            active_import_collection_id = kodi.get_windowprop(
+                'AKL.UpdateCollection.ImportCollectionID'
+            )
+            active_import_operation_id = kodi.get_windowprop(
+                'AKL.UpdateCollection.ImportOperationID'
+            )
+            if (
+                not import_operation_id
+                or active_import_collection_id != romcollection_id
+                or active_import_operation_id != import_operation_id
+            ):
+                logger.warning(
+                    'UPDATE_ROMCOLLECTION: Rejecting stale or mismatched '
+                    'final import for collection "{}".'.format(romcollection_id)
+                )
+                return False
 
-        counter = 0
-        for ruleset in rulesets:
-            sources = []
-            if ruleset.get_source_id() is None:
-                sources = src_repository.find_all()
-            else:
-                sources.append(src_repository.find(ruleset.get_source_id()))
+            active_bulk_id = kodi.get_windowprop(
+                'AKL.UpdateCollection.BulkOperationID'
+            )
+            active_bulk_queue = kodi.get_windowprop(
+                'AKL.UpdateCollection.BulkCollectionQueue'
+            )
 
-            for source in sources:
-                kodi.notify(kodi.translate(41190).format(collection.get_name(), source.get_name()))
+            if active_bulk_id or active_bulk_queue or bulk_operation_id:
+                if (
+                    not bulk_operation_id
+                    or active_bulk_id != bulk_operation_id
+                ):
+                    logger.warning(
+                        'BULK_SCAN_ROMS: Mismatched bulk import ownership.'
+                    )
+                    return False
 
-                roms = [*roms_repository.find_roms_by_source(source)]
-                logger.info(f"Processing {len(roms)} ROMs for ruleset")
-                set_counter = 0
-                progress_dialog = kodi.ProgressDialog()
-                progress_dialog.startProgress(kodi.translate(41185), num_steps=len(roms))
-                for rom in roms:
-                    progress_dialog.incrementStep()
-                    if rom.get_id() in collection_rom_ids:
-                        logger.debug(f"ROM {rom.get_name()} already in collection.Skipping")
-                        continue
+                try:
+                    bulk_collection_queue = (
+                        collection_scan_queue.decode_queue(
+                            active_bulk_queue
+                        )
+                    )
+                except (TypeError, ValueError):
+                    logger.warning(
+                        'BULK_SCAN_ROMS: Invalid bulk import queue.'
+                    )
+                    return False
 
-                    if not ruleset.applies_to(rom):
-                        continue
+                if bulk_collection_queue[0] != romcollection_id:
+                    logger.warning(
+                        'BULK_SCAN_ROMS: Unexpected collection import.'
+                    )
+                    return False
 
-                    logger.debug(f"Adding ROM {rom.get_name()} to ROM Collection {collection.get_name()}")
-                    repository.add_rom_to_romcollection(romcollection_id, rom.get_id())
-                    collection_rom_ids.append(rom.get_id())
-                    set_counter += 1
+    # The import phase owns this collection until its database work ends.
+    # Do not hold the scanner lock during database processing or dialogs.
+    try:
+        uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
+        with uow:
+            repository = ROMCollectionRepository(uow)
+            roms_repository = ROMsRepository(uow)
+            src_repository = SourcesRepository(uow)
 
-                progress_dialog.endProgress()
-                progress_dialog.close()
-        counter += set_counter
-        uow.commit()
+            collection = repository.find_romcollection(romcollection_id)
 
-    AppMediator.async_cmd(
-        'RENDER_ROMCOLLECTION_VIEW',
-        {'romcollection_id': romcollection_id}
-    )
+            if collection is None:
+                logger.warning(
+                    'EXECUTE_ALL_RULESETS: Collection no longer exists.'
+                )
+                return False
 
-    kodi.notify(kodi.translate(41183).format(counter))
+            rulesets = [*repository.find_import_rules_by_collection(collection)]
+
+            if not rulesets:
+                kodi.notify_warn(kodi.translate(41191))
+                return
+
+            roms_in_collection = roms_repository.find_roms_by_romcollection(collection)
+            collection_rom_ids = [rom.get_id() for rom in roms_in_collection]
+
+            counter = 0
+            for ruleset in rulesets:
+                sources = []
+                if ruleset.get_source_id() is None:
+                    sources = src_repository.find_all()
+                else:
+                    sources.append(src_repository.find(ruleset.get_source_id()))
+
+                for source in sources:
+                    if source is None:
+                        logger.warning(
+                            'EXECUTE_ALL_RULESETS: Import source is missing.'
+                        )
+                        return False
+
+                    kodi.notify(kodi.translate(41190).format(collection.get_name(), source.get_name()))
+
+                    roms = [*roms_repository.find_roms_by_source(source)]
+                    logger.info(f"Processing {len(roms)} ROMs for ruleset")
+                    set_counter = 0
+                    progress_dialog = kodi.ProgressDialog()
+                    progress_dialog.startProgress(kodi.translate(41185), num_steps=len(roms))
+                    for rom in roms:
+                        progress_dialog.incrementStep()
+                        if rom.get_id() in collection_rom_ids:
+                            logger.debug(f"ROM {rom.get_name()} already in collection.Skipping")
+                            continue
+
+                        if not ruleset.applies_to(rom):
+                            continue
+
+                        logger.debug(f"Adding ROM {rom.get_name()} to ROM Collection {collection.get_name()}")
+                        repository.add_rom_to_romcollection(romcollection_id, rom.get_id())
+                        collection_rom_ids.append(rom.get_id())
+                        set_counter += 1
+
+                    progress_dialog.endProgress()
+                    progress_dialog.close()
+                    counter += set_counter
+            uow.commit()
+
+        import_committed = True
+    finally:
+        if import_operation_id is not None:
+            with globals.collection_scan_lock:
+                active_import_collection_id = kodi.get_windowprop(
+                    'AKL.UpdateCollection.ImportCollectionID'
+                )
+                active_import_operation_id = kodi.get_windowprop(
+                    'AKL.UpdateCollection.ImportOperationID'
+                )
+                if (
+                    active_import_collection_id == romcollection_id
+                    and active_import_operation_id == import_operation_id
+                ):
+                    if bulk_operation_id is not None:
+                        if not import_committed:
+                            kodi.clear_windowprops(
+                                list(collection_scan_queue.ALL_MARKERS),
+                                prefix=collection_scan_queue.PREFIX
+                            )
+                            logger.warning(
+                                'BULK_SCAN_ROMS: Import failed or stopped. '
+                                'Remaining collection imports cancelled.'
+                            )
+                            kodi.notify_warn(
+                                'Bulk library update stopped. '
+                                'Completed work has been preserved.'
+                            )
+                    else:
+                        kodi.clear_windowprops(
+                            ['ImportCollectionID', 'ImportOperationID'],
+                            prefix='AKL.UpdateCollection.'
+                        )
+                    if bulk_operation_id is None:
+                        logger.info(
+                            'UPDATE_ROMCOLLECTION: Final import ownership released '
+                            'for collection "{}".'.format(romcollection_id)
+                        )
+
+    try:
+        AppMediator.async_cmd(
+            'RENDER_ROMCOLLECTION_VIEW',
+            {'romcollection_id': romcollection_id}
+        )
+
+        AppMediator.async_cmd('RENDER_UNASSIGNED_ROMS_VIEW')
+        kodi.notify(kodi.translate(41183).format(counter))
+
+    except Exception:
+        if bulk_operation_id is None:
+            raise
+
+        logger.exception(
+            'BULK_SCAN_ROMS: Import committed, but view refresh '
+            'or notification dispatch failed.'
+        )
+
+    if bulk_operation_id is not None:
+        return _continue_bulk_collection_import(
+            bulk_operation_id,
+            import_operation_id,
+            romcollection_id,
+            counter
+        )
 
     setup_wizard_collection_id = kodi.get_windowprop(
         'AKL.SetupWizard.CollectionID'
@@ -816,7 +1116,13 @@ def cmd_scrape_systems(args):
     with uow:
         collection_repository = ROMCollectionRepository(uow)
 
-        for romcollection in collection_repository.find_all_romcollections():
+        for romcollection in sorted(
+            collection_repository.find_all_romcollections(),
+            key=lambda item: (
+                item.get_name().casefold(),
+                item.get_id(),
+            ),
+        ):
             collection_options[romcollection.get_id()] = romcollection.get_name()
 
     if not collection_options:
@@ -827,7 +1133,8 @@ def cmd_scrape_systems(args):
     selected_collections = kodi.MultiSelectDialog().select(
         kodi.translate(44153),
         collection_options,
-        preselected=list(collection_options.keys())
+        preselected=list(collection_options.keys()),
+        allow_select_all_none=True
     )
 
     if selected_collections is None:
@@ -863,144 +1170,28 @@ def cmd_scrape_systems(args):
 # --- Remove dead/missing ROMs from collection ---
 @AppMediator.register('REMOVE_DEAD_ROMS_COLLECTION')
 def cmd_remove_dead_roms_collection(args):
-    romcollection_id: str = args['romcollection_id'] if 'romcollection_id' in args else None
+    """Check one collection using protected dead ROM removal."""
 
-    if romcollection_id is None:
-        logger.warning('cmd_remove_dead_roms_collection(): No ROM collection id supplied.')
+    from resources.lib.dead_rom_dialogs import (
+        run_dead_rom_removal,
+    )
+
+    collection_id = args.get("romcollection_id")
+
+    if (
+        not isinstance(collection_id, str)
+        or not collection_id.strip()
+    ):
+        logger.warning(
+            "REMOVE_DEAD_ROMS_COLLECTION: "
+            "No valid collection ID supplied."
+        )
         kodi.notify_warn(kodi.translate(40951))
         return
 
-    uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
-    with uow:
-        collection_repository = ROMCollectionRepository(uow)
-        roms_repository = ROMsRepository(uow)
-
-        romcollection = collection_repository.find_romcollection(romcollection_id)
-
-        if romcollection is None:
-            logger.warning(
-                f'REMOVE_DEAD_ROMS_COLLECTION: ROM collection "{romcollection_id}" not found.'
-            )
-            return
-
-        confirm_scan = kodi.dialog_yesno(
-            kodi.translate(44124).format(
-                romcollection.get_name()
-            ),
-            kodi.translate(44110)
-        )
-
-        if not confirm_scan:
-            logger.info(
-                f'REMOVE_DEAD_ROMS_COLLECTION: Scan cancelled for '
-                f'collection "{romcollection.get_name()}".'
-            )
-            return
-
-        roms = [*roms_repository.find_roms_by_romcollection(romcollection)]
-
-        logger.info(
-            f'REMOVE_DEAD_ROMS_COLLECTION: Checking {len(roms)} ROM(s) '
-            f'in collection "{romcollection.get_name()}"'
-        )
-
-        if len(roms) == 0:
-            kodi.dialog_OK(
-                kodi.translate(44125),
-                kodi.translate(44110)
-            )
-            return
-
-        dead_roms = []
-
-        for rom in roms:
-            rom_path = rom.get_scanned_data_element('file')
-
-            if not rom_path:
-                logger.warning(
-                    f'REMOVE_DEAD_ROMS_COLLECTION: ROM "{rom.get_name()}" '
-                    f'has no scanned file path. Skipping.'
-                )
-                continue
-
-            rom_file = rom.get_scanned_data_element_as_file('file')
-
-            if not rom_file.exists():
-                logger.info(
-                    f'REMOVE_DEAD_ROMS_COLLECTION: Missing ROM '
-                    f'"{rom.get_name()}" -> "{rom_file.getPath()}"'
-                )
-                dead_roms.append(rom)
-
-        if len(dead_roms) == 0:
-            logger.info(
-                f'REMOVE_DEAD_ROMS_COLLECTION: Checked {len(roms)} ROM(s); '
-                f'0 missing; nothing removed.'
-            )
-
-            kodi.dialog_OK(
-                kodi.translate(44113).format(
-                    len(roms)
-                ),
-                kodi.translate(44110)
-            )
-            return
-
-        confirm_remove = kodi.dialog_yesno(
-            kodi.translate(44114).format(
-                len(roms),
-                len(dead_roms)
-            ),
-            kodi.translate(44110)
-        )
-
-        if not confirm_remove:
-            logger.info(
-                f'REMOVE_DEAD_ROMS_COLLECTION: Found {len(dead_roms)} '
-                f'missing ROM(s); user cancelled removal.'
-            )
-            return
-
-        # Remember the affected source IDs before deleting the ROMs.
-        source_ids = set()
-
-        for rom in dead_roms:
-            source_id = rom.get_scanned_by()
-            if source_id:
-                source_ids.add(source_id)
-
-            logger.info(
-                f'REMOVE_DEAD_ROMS_COLLECTION: Removing '
-                f'"{rom.get_name()}" ({rom.get_id()})'
-            )
-            roms_repository.delete_rom(rom.get_id())
-
-        uow.commit()
-
-    logger.info(
-        f'REMOVE_DEAD_ROMS_COLLECTION: Removed {len(dead_roms)} '
-        f'missing ROM(s) from collection "{romcollection.get_name()}"'
+    return run_dead_rom_removal(
+        [("collection", collection_id)]
     )
-
-    kodi.notify(
-        kodi.translate(44115).format(
-            len(dead_roms),
-            romcollection.get_name()
-        )
-    )
-
-    AppMediator.async_cmd(
-        'RENDER_ROMCOLLECTION_VIEW',
-        {'romcollection_id': romcollection_id}
-    )
-
-    for source_id in source_ids:
-        AppMediator.async_cmd(
-            'RENDER_SOURCE_VIEW',
-            {'source_id': source_id}
-        )
-
-    AppMediator.async_cmd('RENDER_VCATEGORY_VIEWS')
 
 @AppMediator.register('CLEAR_ROMS')
 def cmd_clear_roms(args):
@@ -1033,4 +1224,123 @@ def cmd_clear_roms(args):
 
     AppMediator.async_cmd('RENDER_ROMCOLLECTION_VIEW', {'romcollection_id': romcollection_id})
     AppMediator.async_cmd('RENDER_CATEGORY_VIEW', {'category_id': romcollection.get_parent_id()})
+    AppMediator.async_cmd('RENDER_UNASSIGNED_ROMS_VIEW')
     kodi.notify(kodi.translate(40977))
+
+
+
+def _continue_bulk_collection_import(
+    bulk_operation_id,
+    import_operation_id,
+    romcollection_id,
+    imported_count
+):
+    """Advance the bulk queue after a committed collection import."""
+    prefix = collection_scan_queue.PREFIX
+
+    with globals.collection_scan_lock:
+        if (
+            kodi.get_windowprop(prefix + 'BulkOperationID')
+                != bulk_operation_id
+            or kodi.get_windowprop(prefix + 'ImportOperationID')
+                != import_operation_id
+            or kodi.get_windowprop(prefix + 'ImportCollectionID')
+                != romcollection_id
+        ):
+            logger.warning(
+                'BULK_SCAN_ROMS: Stale import continuation rejected.'
+            )
+            return False
+
+        try:
+            queue = collection_scan_queue.decode_queue(
+                kodi.get_windowprop(prefix + 'BulkCollectionQueue')
+            )
+
+            if queue[0] != romcollection_id:
+                raise ValueError('Unexpected completed collection.')
+
+            queue.pop(0)
+
+            if kodi.get_windowprop(
+                prefix + 'BulkCancelRequested'
+            ) == bulk_operation_id:
+                kodi.clear_windowprops(
+                    list(collection_scan_queue.ALL_MARKERS),
+                    prefix=prefix
+                )
+
+                logger.info(
+                    'BULK_SCAN_ROMS: Cancellation completed after '
+                    'collection %s committed.',
+                    romcollection_id
+                )
+
+                kodi.notify_warn(
+                    'Bulk library update cancelled. '
+                    'Completed work has been preserved.'
+                )
+                return False
+
+            logger.info(
+                'BULK_SCAN_ROMS: Completed collection %s; '
+                '%d ROM(s) imported; %d collection(s) remaining.',
+                romcollection_id,
+                imported_count,
+                len(queue)
+            )
+
+            if not queue:
+                kodi.clear_windowprops(
+                    list(collection_scan_queue.ALL_MARKERS),
+                    prefix=prefix
+                )
+
+                logger.info(
+                    'BULK_SCAN_ROMS: All selected library updates completed.'
+                )
+                kodi.notify('Bulk ROM library update completed.')
+                return True
+
+            next_collection_id = queue[0]
+            next_operation_id = uuid.uuid4().hex
+
+            kodi.set_windowprop(
+                prefix + 'BulkCollectionQueue',
+                collection_scan_queue.encode_queue(queue)
+            )
+            kodi.set_windowprop(
+                prefix + 'ImportCollectionID',
+                next_collection_id
+            )
+            kodi.set_windowprop(
+                prefix + 'ImportOperationID',
+                next_operation_id
+            )
+
+            AppMediator.async_cmd(
+                'EXECUTE_ALL_RULESETS',
+                {
+                    'romcollection_id': next_collection_id,
+                    'import_operation_id': next_operation_id,
+                    'bulk_operation_id': bulk_operation_id
+                }
+            )
+
+            return True
+
+        except Exception:
+            logger.exception(
+                'BULK_SCAN_ROMS: Collection continuation failed.'
+            )
+
+            kodi.clear_windowprops(
+                list(collection_scan_queue.ALL_MARKERS),
+                prefix=prefix
+            )
+
+            kodi.notify_warn(
+                'Bulk library update stopped. '
+                'Completed work has been preserved.'
+            )
+            return False

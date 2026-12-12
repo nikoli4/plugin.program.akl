@@ -24,7 +24,12 @@ import json
 
 # AKL modules
 from resources.lib import globals
+from resources.lib import queries as qry
 from resources.lib.domain import g_assetFactory
+from resources.lib.bulk_scrape_sessions import (
+    bulk_scrape_sessions,
+    BulkScrapeSessionError,
+)
 from resources.lib.repositories import UnitOfWork, ROMsRepository, ROMCollectionRepository, SourcesRepository, LaunchersRepository
 
 logger = logging.getLogger(__name__)
@@ -50,6 +55,83 @@ def qry_get_rom(rom_id: str) -> str:
             
         rom_dto = rom.create_dto()
         return json.dumps(rom_dto.get_data_dic())
+
+
+
+def resolve_bulk_rom_artwork_paths(
+    rom,
+    source_repository,
+    fallback_paths_by_source,
+):
+    """Resolve missing ROM artwork paths using existing AKL rules."""
+
+    source_id = rom.get_scanned_by()
+
+    if source_id not in fallback_paths_by_source:
+        source = None
+
+        if source_id:
+            source = source_repository.find(source_id)
+
+        fallback_paths_by_source[source_id] = (
+            g_assetFactory.get_rom_asset_paths(source=source)
+        )
+
+    rom.update_missing_asset_paths(
+        fallback_paths_by_source[source_id]
+    )
+
+    return rom
+
+
+def qry_get_bulk_scrape_roms(session_id: str) -> str:
+    """Return the complete authorized inventory for a bulk scrape."""
+
+    try:
+        rom_ids = bulk_scrape_sessions.get_rom_ids(session_id)
+    except BulkScrapeSessionError:
+        return None
+
+    uow = UnitOfWork(globals.g_PATHS.DATABASE_FILE_PATH)
+
+    with uow:
+        rom_repository = ROMsRepository(uow)
+        source_repository = SourcesRepository(uow)
+
+        fallback_paths_by_source = {}
+        data = []
+
+        for rom_id in rom_ids:
+            # Verify existence before find_rom() accesses metadata.
+            uow.execute(qry.SELECT_ROM, rom_id)
+            if uow.single_result() is None:
+                return None
+
+            rom = rom_repository.find_rom(rom_id)
+
+            if rom is None or rom.get_id() != rom_id:
+                return None
+
+            resolve_bulk_rom_artwork_paths(
+                rom,
+                source_repository,
+                fallback_paths_by_source,
+            )
+
+            rom_dto = rom.create_dto()
+            data.append(rom_dto.get_data_dic())
+
+        if len(data) != len(rom_ids):
+            return None
+
+        # Reject a session that became inactive during retrieval.
+        try:
+            if bulk_scrape_sessions.get_rom_ids(session_id) != rom_ids:
+                return None
+        except BulkScrapeSessionError:
+            return None
+
+        return json.dumps(data)
 
 
 def qry_get_rom_collection(collection_id: str) -> str:

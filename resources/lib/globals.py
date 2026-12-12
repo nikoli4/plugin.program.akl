@@ -18,6 +18,7 @@
 # Globals to be used by the addon
 
 import routing
+import threading
 # --- Kodi stuff ---
 import xbmcaddon
 
@@ -120,6 +121,10 @@ g_PATHS: AKL_Paths
 
 WEBSERVER_HOST = '127.0.0.1'
 WEBSERVER_PORT = 57300
+
+# Synchronize collection scan queue changes and scanner callbacks.
+# Shared by collection update, cancellation, and callback handlers.
+collection_scan_lock = threading.RLock()
 
 
 #

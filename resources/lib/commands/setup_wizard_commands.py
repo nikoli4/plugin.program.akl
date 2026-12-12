@@ -154,19 +154,105 @@ def cmd_process_scrape_queue(args):
         f'"{romcollection_id}" (1 of {len(scrape_queue)}).'
     )
 
-    kodi.set_windowprop(
-        'AKL.SetupWizard.SystemScrapeCollectionID',
-        romcollection_id
+    from uuid import uuid4
+
+    from ..system_scrape_sessions import (
+        system_scrape_sessions,
+        system_queue_lock,
     )
 
-    AppMediator.async_cmd(
-        'SCRAPE_SYSTEM',
-        {
-            'romcollection_id': romcollection_id,
-            'prepared_scraper_id': system_scraper_id,
-            'prepared_scraper_settings': system_scraper_settings
-        }
-    )
+    with system_queue_lock:
+
+        if (
+            system_scrape_sessions.snapshot() is not None
+            or kodi.get_windowprop(
+                "AKL.BulkSystemScrape.QueueID"
+            )
+            or kodi.get_windowprop(
+                "AKL.SetupWizard.SystemScrapeCollectionID"
+            )
+            or kodi.get_windowprop(
+                "AKL.SetupWizard.SystemScrapeOperationID"
+            )
+        ):
+
+            kodi.notify_warn(
+                "Another system scrape is already active."
+            )
+
+            return False
+
+        request_id = uuid4().hex
+
+        try:
+
+            kodi.set_windowprop(
+                "AKL.SetupWizard.SystemScrapeRequestID",
+                request_id,
+            )
+
+            kodi.set_windowprop(
+                "AKL.SetupWizard.SystemScrapeCollectionID",
+                romcollection_id,
+            )
+
+            operation_id = AppMediator.sync_cmd(
+                "SCRAPE_SYSTEM",
+                {
+                    "romcollection_id": romcollection_id,
+                    "prepared_scraper_id": system_scraper_id,
+                    "prepared_scraper_settings": system_scraper_settings,
+                    "system_wizard_request_id": request_id,
+                },
+            )
+
+            active = system_scrape_sessions.snapshot()
+
+            if (
+                not isinstance(operation_id, str)
+                or active is None
+                or active["operation_id"] != operation_id
+                or kodi.get_windowprop(
+                    "AKL.SetupWizard.SystemScrapeOperationID"
+                ) != operation_id
+            ):
+
+                raise RuntimeError(
+                    "Setup Assistant dispatch was not confirmed."
+                )
+
+            return True
+
+        except Exception:
+
+            logger.exception(
+                "SETUP_WIZARD: System scrape preparation failed."
+            )
+
+            if kodi.get_windowprop(
+                "AKL.SetupWizard.SystemScrapeRequestID"
+            ) == request_id:
+
+                kodi.clear_windowprops([
+                    "AKL.SetupWizard.SystemScrapeCollectionID",
+                    "AKL.SetupWizard.SystemScrapeOperationID",
+                ])
+
+            kodi.notify_warn(
+                "Unable to start Setup Assistant system scrape."
+            )
+
+            return False
+
+        finally:
+
+            if kodi.get_windowprop(
+                "AKL.SetupWizard.SystemScrapeRequestID"
+            ) == request_id:
+
+                kodi.clear_windowprops([
+                    "AKL.SetupWizard.SystemScrapeRequestID"
+                ])
 
 def _setup_new_system(args):
     logger.debug('SETUP_WIZARD: Starting new system setup')
@@ -185,6 +271,8 @@ def _setup_new_system(args):
         'AKL.SetupWizard.CategoryID',
         'AKL.SetupWizard.CollectionID',
         'AKL.SetupWizard.SystemScrapeCollectionID',
+        'AKL.SetupWizard.SystemScrapeOperationID',
+        'AKL.SetupWizard.SystemScrapeRequestID',
         'AKL.SetupWizard.GameScrapeCollectionID'
     ])
 

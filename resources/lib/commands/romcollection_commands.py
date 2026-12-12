@@ -314,13 +314,39 @@ def cmd_romcollection_delete(args):
             return
             
         logger.info('Deleting romcollection "{}" ID {}'.format(romcollection_name, romcollection.get_id()))
+        # Explicitly remove collection memberships without deleting ROM records.
+        # Keep all cleanup in the same transaction as collection deletion.
+        uow.execute(
+            'DELETE FROM roms_in_romcollection WHERE romcollection_id = ?',
+            romcollection.get_id()
+        )
+        # Source rules have no foreign keys and must be removed explicitly.
+        uow.execute(
+            'DELETE FROM collection_source_ruleset WHERE collection_id = ?',
+            romcollection.get_id()
+        )
+        # Remove collection launcher associations, not launcher definitions.
+        uow.execute(
+            'DELETE FROM romcollection_launchers WHERE romcollection_id = ?',
+            romcollection.get_id()
+        )
+        # Remove collection artwork associations, preserving shared assets.
+        uow.execute(
+            'DELETE FROM romcollection_assets WHERE romcollection_id = ?',
+            romcollection.get_id()
+        )
+        # Remove collection-specific ROM artwork mappings.
+        uow.execute(
+            'DELETE FROM romcollection_roms_assetmappings WHERE romcollection_id = ?',
+            romcollection.get_id()
+        )
         repository.delete_romcollection(romcollection.get_id())
         uow.commit()
         
     kodi.notify(kodi.translate(41018).format(romcollection_name))
     AppMediator.async_cmd('RENDER_CATEGORY_VIEW', {'category_id': romcollection.get_parent_id()})
     AppMediator.async_cmd('CLEANUP_VIEWS')
-    AppMediator.sync_cmd('EDIT_ROMCOLLECTION', args)
+    AppMediator.async_cmd('RENDER_UNASSIGNED_ROMS_VIEW')
 
 
 # --- Atomic commands ---

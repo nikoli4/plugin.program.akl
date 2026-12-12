@@ -21,6 +21,7 @@ import resources.lib.commands.addon_commands
 import resources.lib.commands.category_commands
 import resources.lib.commands.romcollection_commands
 import resources.lib.commands.romcollection_roms_commands
+import resources.lib.commands.bulk_tools_commands
 import resources.lib.commands.rom_commands
 import resources.lib.commands.rom_launcher_commands
 import resources.lib.commands.source_commands

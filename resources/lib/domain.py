@@ -1532,13 +1532,14 @@ class Source(ROMAddon):
     def get_last_scan_timestamp(self):
         return self.entity_data["last_scan_timestamp"]
 
-    def get_scan_command(self) -> dict:
+    def get_scan_command(self, scan_operation_id=None) -> dict:
         return addons.create_scan_command(
             globals.WEBSERVER_HOST,
             settings.getSettingAsInt('webserver_port'),
             self.get_id(),
             constants.OBJ_SOURCE,
-            self.get_id()
+            self.get_id(),
+            scan_operation_id=scan_operation_id
         )
 
     def get_configure_command(self) -> dict:
@@ -1645,7 +1646,8 @@ class ScraperAddon(ROMAddon):
             entity: EntityABC,
             platform: str,
             system_name: str,
-            asset_paths: dict):
+            asset_paths: dict,
+            system_operation_id: str = None):
 
         kodi.run_script(
             self.addon.get_addon_id(),
@@ -1658,7 +1660,8 @@ class ScraperAddon(ROMAddon):
                 self.get_settings(),
                 platform,
                 system_name,
-                asset_paths
+                asset_paths,
+                system_operation_id=system_operation_id
             )
         )
 
@@ -2649,7 +2652,7 @@ class ROM(MetaDataItemABC):
                 'pclone_status': constants.PCLONE_STATUS_NONE,
                 'cloneof': '',
                 'platform': '',
-                'scanned_by_id': '',
+                'scanned_by_id': None,
                 'box_size': '',
                 'm_year': '',
                 'm_genre': '',
@@ -2937,6 +2940,12 @@ class ROM(MetaDataItemABC):
         for key in list(dto_data.keys()):
             if key in self.entity_data:
                 dto_data[key] = self.entity_data[key]
+
+        # Domain ROM fields use different names from API DTO fields.
+        dto_data['m_nplayers'] = self.get_number_of_players()
+        dto_data['m_nplayers_online'] = self.get_number_of_players_online()
+        dto_data['m_esrb'] = self.get_esrb_rating()
+        dto_data['m_pegi'] = self.get_pegi_rating()
 
         dto_data['tags'] = self.get_tags()
 
@@ -3678,6 +3687,37 @@ class VirtualCollectionFactory(object):
                 Asset({'id' : '', 'asset_type' : constants.ASSET_FANART_ID, 'filepath' : globals.g_PATHS.FANART_FILE_PATH.getPath()}),
                 Asset({'id' : '', 'asset_type' : constants.ASSET_ICON_ID,   'filepath' : globals.g_PATHS.ADDON_CODE_DIR.pjoin('media/theme/Most_played_icon.png').getPath()}),
                 Asset({'id' : '', 'asset_type' : constants.ASSET_POSTER_ID, 'filepath' : globals.g_PATHS.ADDON_CODE_DIR.pjoin('media/theme/Most_played_poster.png').getPath()}),
+            ])
+
+        if vcollection_id == 'unassigned_roms':
+            return VirtualCollection(dict(default_entity_data, **{
+                'id': vcollection_id,
+                'm_name': 'Unassigned ROMs',
+                'plot': (
+                    'ROMs preserved after source deletion that are not '
+                    'assigned to an existing collection.'
+                ),
+                'finished': False
+            }), [
+                Asset({
+                    'id': '',
+                    'asset_type': constants.ASSET_FANART_ID,
+                    'filepath': globals.g_PATHS.FANART_FILE_PATH.getPath()
+                }),
+                Asset({
+                    'id': '',
+                    'asset_type': constants.ASSET_ICON_ID,
+                    'filepath': globals.g_PATHS.ADDON_CODE_DIR.pjoin(
+                        'media/theme/ROM_Collections_icon.png'
+                    ).getPath()
+                }),
+                Asset({
+                    'id': '',
+                    'asset_type': constants.ASSET_POSTER_ID,
+                    'filepath': globals.g_PATHS.ADDON_CODE_DIR.pjoin(
+                        'media/theme/ROM_Collections_poster.png'
+                    ).getPath()
+                }),
             ])
 
         return None

@@ -2900,3 +2900,64 @@ msgstr ""
 msgctxt "#44173"
 msgid "Launch With..."
 msgstr ""
+
+############################
+# Bulk Tools
+############################
+
+msgctxt "#44174"
+msgid "Bulk Tools"
+msgstr ""
+
+msgctxt "#44175"
+msgid "Scrape System Information & Artwork"
+msgstr ""
+
+msgctxt "#44176"
+msgid "Scrape ROM Information & Artwork"
+msgstr ""
+
+msgctxt "#44177"
+msgid "Scan / Update ROM Libraries"
+msgstr ""
+
+msgctxt "#44178"
+msgid "Remove Dead ROMs"
+msgstr ""
+
+msgctxt "#44179"
+msgid "Cleanup & Maintenance"
+msgstr ""
+
+msgctxt "#44180"
+msgid "Cancel (Do not scrape)"
+msgstr ""
+
+msgctxt "#44181"
+msgid "Start scrape for {} unique ROMs"
+msgstr ""
+
+msgctxt "#44182"
+msgid "Remove ROM from AKL Favourites"
+msgstr ""
+
+msgctxt "#44183"
+msgid "Unable to update ROM favourite status"
+msgstr ""
+
+msgctxt "#44184"
+msgid "Favourite status saved. Unable to refresh views."
+msgstr ""
+
+msgctxt "#44185"
+msgid "You haven't added any games to your AKL favourites yet."
+msgstr ""
+
+msgctxt "#44186"
+msgid "Virtual collection or category '{0}' has no items."
+msgstr ""
+
+msgctxt "#44187"
+msgid "The generated virtual view is missing or invalid. Regenerate it now?"
+msgstr ""
+

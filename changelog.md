@@ -1,3 +1,46 @@
+## 1.7.12
+
+### New features
+- Added a centralized Bulk Tools menu for library-wide maintenance operations.
+- Added bulk ROM metadata and artwork scraping with configurable field and artwork selection.
+- Added bulk system scraping and ROM scanning operations.
+- Added bulk removal of missing ROM records with explicit user review.
+- Added local NFO and artwork discovery through the bulk scraping framework.
+- Added detached ROM reconnection tools to help recover games whose original scanning sources are no longer available.
+- Added Nintendo Switch 2 platform support through the updated AKL Library Module.
+
+### Database integrity and data protection
+- Added startup database integrity checks and repair for supported historical database inconsistencies.
+- Added automatic database backups before integrity repairs.
+- Preserved ROM records when their original scanning source no longer exists.
+- Added safe migration of standalone ROM source references.
+- Added restricted transactional storage for scraper metadata, artwork and additive tags.
+- Added persistent scraper operation recovery, storage receipts and recovery journals.
+- Improved protection of existing game records and unrelated library data during scraper updates.
+- Improved handling of interrupted, failed and cancelled operations.
+
+### Artwork and library maintenance
+- Added artwork database and file auditing tools.
+- Added reviewed cleanup of unassociated artwork records.
+- Added temporary artwork file cleanup.
+- Added duplicate ROM auditing.
+- Improved artwork download validation, staging and publication.
+- Added transactional SMB artwork handling for supported standard scraping operations.
+- Improved metadata and artwork view refreshing following successful scraping.
+
+### Scanning and interface improvements
+- Ordinary ROM scans now preserve missing game records until explicitly removed.
+- Failed or cancelled scans avoid submitting incomplete scan results.
+- Improved handling of AKL Favourites.
+- Improved handling of empty virtual collections and missing generated views.
+- Moved the NFO update option into the scraping settings section.
+- Improved scraper progress, cancellation and selection dialogs.
+
+### Compatibility
+- Requires AKL Revival Library Module 1.4.6.
+- Update the companion scanner and scraper add-ons alongside this release to use the new bulk operations and storage framework.
+- Back up existing AKL userdata before upgrading.
+
 ## 1.7.11
 
 - Added Launch With... to select a launcher for an individual game.
