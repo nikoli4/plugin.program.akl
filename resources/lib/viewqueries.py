@@ -74,6 +74,45 @@ def qry_get_root_items():
     if settings.getSettingAsBool('display_hide_mostplayed'):
         hidden_root_items.add('most_played')
 
+    # Unassigned ROMs is visible only when its generated collection
+    # contains games. Keep the root cache entry so targeted collection
+    # refreshes can make it visible again without rebuilding the root.
+    if any(
+        item.get('id') == 'unassigned_roms'
+        for item in container.get('items', [])
+    ):
+        try:
+            unassigned_view = views_repository.find_items(
+                'unassigned_roms',
+                constants.OBJ_COLLECTION_VIRTUAL
+            )
+
+            valid_unassigned_view = (
+                isinstance(unassigned_view, dict)
+                and unassigned_view.get('id') == 'unassigned_roms'
+                and unassigned_view.get('obj_type')
+                    == constants.OBJ_COLLECTION_VIRTUAL
+                and isinstance(unassigned_view.get('name'), str)
+                and isinstance(unassigned_view.get('items'), list)
+                and all(
+                    isinstance(item, dict)
+                    for item in unassigned_view['items']
+                )
+            )
+
+            if (
+                valid_unassigned_view
+                and not unassigned_view['items']
+            ):
+                hidden_root_items.add('unassigned_roms')
+
+        except Exception:
+            # An unreadable cache is not a confirmed empty collection.
+            # Keep its root entry available for existing recovery logic.
+            logger.exception(
+                'Unable to determine Unassigned ROMs visibility'
+            )
+
     if hidden_root_items:
         container['items'] = [
             item for item in container.get('items', [])

@@ -635,6 +635,7 @@ def cmd_add_standalone_source(args):
         uow.commit()
         
     AppMediator.async_cmd('RENDER_SOURCES_VIEW')
+    AppMediator.async_cmd('RENDER_UNASSIGNED_ROMS_VIEW')
     kodi.notify(kodi.translate(41035).format(rom_name))
     kodi.refresh_container()
 
@@ -1033,4 +1034,5 @@ def cmd_import_roms_json(args):
     AppMediator.async_cmd('RENDER_SOURCE_VIEW', {'source_id': source_id})
     for collection_id in collection_ids:
         AppMediator.async_cmd('RENDER_ROMCOLLECTION_VIEW', {'romcollection_id': collection_id})
+    AppMediator.async_cmd('RENDER_UNASSIGNED_ROMS_VIEW')
     kodi.notify(kodi.translate(40978))

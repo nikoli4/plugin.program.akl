@@ -97,14 +97,53 @@ def _classify_record(record, vfs=None):
     )
 
 
+INVALID = "invalid"
+
+
+def _invalid_evidence(connection, record, vfs=None):
+    """Require positive recognition and an existing file."""
+
+    if _classify_record(record, vfs) != PRESENT:
+        return None
+
+    from resources.lib.invalid_rom_detection import (
+        evaluate_invalid_rom,
+    )
+
+    evidence = evaluate_invalid_rom(
+        connection, record["rom_id"]
+    )
+
+    if evidence is None:
+        return None
+
+    if evidence.get("rom_id") != record["rom_id"]:
+        return None
+
+    if evidence.get("file_path") != record["file_path"]:
+        return None
+
+    return evidence
+
+
 class DeadRomScanCancelled(Exception):
     """The read-only inventory scan was cancelled."""
 
 
 def build_review_inventory(
-    connection, rom_ids, vfs=None, progress=None
+    connection, rom_ids, vfs=None, progress=None,
+    include_invalid=False, include_missing=True
 ):
     """Inspect selected ROMs without modifying the database."""
+
+    if type(include_invalid) is not bool:
+        raise ValueError("Invalid recognition option")
+
+    if type(include_missing) is not bool:
+        raise ValueError("Invalid missing-file option")
+
+    if not include_invalid and not include_missing:
+        raise ValueError("No scan mode selected")
 
     rom_ids = _normalize_rom_ids(rom_ids)
 
@@ -116,6 +155,12 @@ def build_review_inventory(
         "unsupported": [],
         "not_found": [],
     }
+
+    if include_invalid:
+        result[INVALID] = []
+
+    if not include_missing:
+        result["missing_not_selected"] = []
 
     total = len(rom_ids)
 
@@ -131,6 +176,21 @@ def build_review_inventory(
             continue
 
         status = _classify_record(record, vfs)
+
+        if status == PRESENT and include_invalid:
+            evidence = _invalid_evidence(
+                connection, record, vfs
+            )
+
+            if evidence is not None:
+                status = INVALID
+                record["invalid_evidence"] = evidence
+
+        if status == MISSING and not include_missing:
+            record["status"] = MISSING
+            result["missing_not_selected"].append(record)
+            continue
+
         record["status"] = status
         result[status].append(record)
 
@@ -173,9 +233,24 @@ def revalidate_review_inventory(
         if not isinstance(approved, dict):
             raise ValueError("Invalid approved record")
 
-        if approved.get("status") != MISSING:
+        approved_status = approved.get("status")
+
+        if approved_status not in (MISSING, INVALID):
             raise ValueError(
-                "Only reviewed missing ROMs may be approved"
+                "Only reviewed missing or invalid ROMs "
+                "may be approved"
+            )
+
+        if approved_status == INVALID:
+            if not isinstance(
+                approved.get("invalid_evidence"), dict
+            ):
+                raise ValueError(
+                    "Invalid ROM approval requires evidence"
+                )
+        elif "invalid_evidence" in approved:
+            raise ValueError(
+                "Unexpected invalid recognition evidence"
             )
 
         rom_id = approved.get("rom_id")
@@ -197,7 +272,7 @@ def revalidate_review_inventory(
         expected = {
             key: value
             for key, value in approved.items()
-            if key != "status"
+            if key not in ("status", "invalid_evidence")
         }
 
         if current != expected:
@@ -205,6 +280,31 @@ def revalidate_review_inventory(
             continue
 
         status = _classify_record(current, vfs)
+
+        if approved_status == INVALID:
+            if status != PRESENT:
+                # Never convert an invalid-ROM approval
+                # into authorization for a missing ROM.
+                if status == MISSING:
+                    result["changed"].append(rom_id)
+                else:
+                    result[status].append(rom_id)
+
+                continue
+
+            evidence = _invalid_evidence(
+                connection, current, vfs
+            )
+
+            if (
+                evidence is not None
+                and evidence == approved["invalid_evidence"]
+            ):
+                result["verified_rom_ids"].append(rom_id)
+            else:
+                result["changed"].append(rom_id)
+
+            continue
 
         if status == MISSING:
             result["verified_rom_ids"].append(rom_id)

@@ -3694,8 +3694,8 @@ class VirtualCollectionFactory(object):
                 'id': vcollection_id,
                 'm_name': 'Unassigned ROMs',
                 'plot': (
-                    'ROMs preserved after source deletion that are not '
-                    'assigned to an existing collection.'
+                    'ROMs that are not assigned to any existing '
+                    'ROM collection.'
                 ),
                 'finished': False
             }), [
@@ -3732,7 +3732,7 @@ class VirtualCollectionFactory(object):
             'm_name' : collection_value,
             'plot': kodi.translate(44008).format(collection_value),
             'collection_value': collection_value,
-            'finished': settings.getSettingAsBool('display_hide_vcategories')
+            'finished': False
         }), [
             Asset({
                 'id': '',
@@ -3752,7 +3752,7 @@ class VirtualCategoryFactory(object):
                 'id' : vcategory_id,
                 'm_name' : kodi.translate(42066),
                 'plot': kodi.translate(44009),
-                'finished': settings.getSettingAsBool('display_hide_vcategories')
+                'finished': False
             }), [
                 Asset({'id' : '', 'asset_type' : constants.ASSET_FANART_ID, 'filepath' : globals.g_PATHS.FANART_FILE_PATH.getPath()}),
                 Asset({'id' : '', 'asset_type' : constants.ASSET_ICON_ID,   'filepath' : globals.g_PATHS.ADDON_CODE_DIR.pjoin('media/theme/Browse_by_icon.png').getPath()}),
@@ -3764,7 +3764,7 @@ class VirtualCategoryFactory(object):
                 'id' : vcategory_id,
                 'm_name' : kodi.translate(42067),
                 'plot': kodi.translate(44010),
-                'finished': settings.getSettingAsBool('display_hide_vcategories')
+                'finished': False
             }), [
                 Asset({'id' : '', 'asset_type' : constants.ASSET_FANART_ID, 'filepath' : globals.g_PATHS.FANART_FILE_PATH.getPath()}),
                 Asset({'id' : '', 'asset_type' : constants.ASSET_ICON_ID,   'filepath' : globals.g_PATHS.ADDON_CODE_DIR.pjoin('media/theme/Browse_by_Title_icon.png').getPath()}),
@@ -3776,7 +3776,7 @@ class VirtualCategoryFactory(object):
                 'id' : vcategory_id,
                 'm_name' : kodi.translate(42068),
                 'plot': kodi.translate(44011),
-                'finished': settings.getSettingAsBool('display_hide_vcategories')
+                'finished': False
             }), [
                 Asset({'id' : '', 'asset_type' : constants.ASSET_FANART_ID, 'filepath' : globals.g_PATHS.FANART_FILE_PATH.getPath()}),
                 Asset({'id' : '', 'asset_type' : constants.ASSET_ICON_ID,   'filepath' : globals.g_PATHS.ADDON_CODE_DIR.pjoin('media/theme/Browse_by_Year_icon.png').getPath()}),
@@ -3788,7 +3788,7 @@ class VirtualCategoryFactory(object):
                 'id' : vcategory_id,
                 'm_name' : kodi.translate(42069),
                 'plot': kodi.translate(44012),
-                'finished': settings.getSettingAsBool('display_hide_vcategories')
+                'finished': False
             }), [
                 Asset({'id' : '', 'asset_type' : constants.ASSET_FANART_ID, 'filepath' : globals.g_PATHS.FANART_FILE_PATH.getPath()}),
                 Asset({'id' : '', 'asset_type' : constants.ASSET_ICON_ID,   'filepath' : globals.g_PATHS.ADDON_CODE_DIR.pjoin('media/theme/Browse_by_Genre_icon.png').getPath()}),
@@ -3800,7 +3800,7 @@ class VirtualCategoryFactory(object):
                 'id' : vcategory_id,
                 'm_name' : kodi.translate(42070),
                 'plot': kodi.translate(44013),
-                'finished': settings.getSettingAsBool('display_hide_vcategories')
+                'finished': False
             }), [
                 Asset({'id' : '', 'asset_type' : constants.ASSET_FANART_ID, 'filepath' : globals.g_PATHS.FANART_FILE_PATH.getPath()}),
                 Asset({'id' : '', 'asset_type' : constants.ASSET_ICON_ID,   'filepath' : globals.g_PATHS.ADDON_CODE_DIR.pjoin('media/theme/Browse_by_Developer_icon.png').getPath()}),
@@ -3812,7 +3812,7 @@ class VirtualCategoryFactory(object):
                 'id' : vcategory_id,
                 'm_name' : kodi.translate(42071),
                 'plot': kodi.translate(44014),
-                'finished': settings.getSettingAsBool('display_hide_vcategories')
+                'finished': False
             }), [
                 Asset({'id' : '', 'asset_type' : constants.ASSET_FANART_ID, 'filepath' : globals.g_PATHS.FANART_FILE_PATH.getPath()}),
                 Asset({'id' : '', 'asset_type' : constants.ASSET_ICON_ID,   'filepath' : globals.g_PATHS.ADDON_CODE_DIR.pjoin('media/theme/Browse_by_NPlayers_icon.png').getPath()}),
@@ -3824,7 +3824,7 @@ class VirtualCategoryFactory(object):
                 'id' : vcategory_id,
                 'm_name': kodi.translate(42072),
                 'plot': kodi.translate(44015),
-                'finished': settings.getSettingAsBool('display_hide_vcategories')
+                'finished': False
             }), [
                 Asset({'id' : '', 'asset_type' : constants.ASSET_FANART_ID, 'filepath' : globals.g_PATHS.FANART_FILE_PATH.getPath()}),
                 Asset({'id' : '', 'asset_type' : constants.ASSET_ICON_ID,   'filepath' : globals.g_PATHS.ADDON_CODE_DIR.pjoin('media/theme/Browse_by_ESRB_icon.png').getPath()}),
@@ -3836,7 +3836,7 @@ class VirtualCategoryFactory(object):
                 'id' : vcategory_id,
                 'm_name': kodi.translate(42073),
                 'plot': kodi.translate(44016),
-                'finished': settings.getSettingAsBool('display_hide_vcategories')
+                'finished': False
             }, [
                 Asset({'id' : '', 'asset_type' : constants.ASSET_FANART_ID, 'filepath' : globals.g_PATHS.FANART_FILE_PATH.getPath()}),
                 Asset({'id' : '', 'asset_type' : constants.ASSET_ICON_ID,   'filepath' : globals.g_PATHS.ADDON_CODE_DIR.pjoin('media/theme/Browse_by_PEGI_icon.png').getPath()}),
@@ -3848,7 +3848,7 @@ class VirtualCategoryFactory(object):
                 'id' : vcategory_id,
                 'm_name': kodi.translate(42074),
                 'plot': kodi.translate(44017),
-                'finished': settings.getSettingAsBool('display_hide_vcategories')
+                'finished': False
             }), [
                 Asset({'id' : '', 'asset_type' : constants.ASSET_FANART_ID, 'filepath' : globals.g_PATHS.FANART_FILE_PATH.getPath()}),
                 Asset({'id' : '', 'asset_type' : constants.ASSET_ICON_ID,   'filepath' : globals.g_PATHS.ADDON_CODE_DIR.pjoin('media/theme/Browse_by_User_Rating_icon.png').getPath()}),

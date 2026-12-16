@@ -331,6 +331,12 @@ class AppService(object):
             globals.g_PATHS.DATABASE_FILE_PATH.getPathTranslated()
         )
 
+        from resources.lib.startup_view_sync import StartupViewSync
+
+        view_sync = StartupViewSync(
+            globals.g_PATHS.ADDON_DATA_DIR.getPathTranslated()
+        )
+
         recovery = reconcile_startup_recovery(database_path)
 
         maintenance_allowed = (
@@ -377,6 +383,7 @@ class AppService(object):
             logger.info(
                 "No database present. Going to create database file."
             )
+            view_sync.require("database_initialization")
             self._initial_setup(uow)
 
         db_version = uow.get_database_version()
@@ -401,7 +408,8 @@ class AppService(object):
 
             try:
                 self._do_version_upgrade(
-                    uow, LooseVersion(db_version)
+                    uow, LooseVersion(db_version),
+                    before_change=view_sync.require
                 )
             except Exception:
                 migration_failed = True
@@ -463,7 +471,8 @@ class AppService(object):
                 )
 
                 integrity_result = repair_database_integrity(
-                    database_path
+                    database_path,
+                    before_change=view_sync.require
                 )
 
                 logger.info(
@@ -518,6 +527,38 @@ class AppService(object):
 
             return
 
+        # Finish database migrations before automatic scanning or
+        # exposing generated views through the running service.
+        try:
+            if self.monitor.abortRequested():
+                raise RuntimeError("Startup shutdown requested")
+
+            self._run_standalone_source_migration(
+                before_change=view_sync.require
+            )
+
+            if self.monitor.abortRequested():
+                raise RuntimeError("Startup shutdown requested")
+
+            self._run_collection_launcher_inheritance_migration(
+                before_change=view_sync.require
+            )
+
+            if self.monitor.abortRequested():
+                raise RuntimeError("Startup shutdown requested")
+
+        except Exception:
+            logger.exception(
+                "VIEW_SYNC: Database startup migrations incomplete."
+            )
+            bulk_scrape_sessions.set_readiness(
+                False, "Database startup migrations incomplete."
+            )
+            kodi.set_windowprop('akl_server_state', 'STOPPED')
+            if not self.monitor.abortRequested():
+                kodi.notify_error(kodi.translate(40954))
+            return
+
         # Scan queues are runtime-only. Never resume an abandoned
         # operation using stale Kodi window properties.
         from resources.lib import collection_scan_queue
@@ -555,6 +596,25 @@ class AppService(object):
 
 
 
+
+        try:
+            self._synchronize_startup_views(view_sync)
+
+            if self.monitor.abortRequested():
+                raise RuntimeError("Startup shutdown requested")
+
+        except Exception:
+            logger.exception(
+                "VIEW_SYNC: Required startup rebuild incomplete; "
+                "will retry on next startup."
+            )
+            bulk_scrape_sessions.set_readiness(
+                False, "Required startup view rebuild incomplete."
+            )
+            kodi.set_windowprop('akl_server_state', 'STOPPED')
+            if not self.monitor.abortRequested():
+                kodi.notify_error(kodi.translate(40954))
+            return
 
         # WEBSERVICE
 
@@ -599,19 +659,7 @@ class AppService(object):
 
         self._restore_pending_collection()
 
-        # Normalize legacy standalone ROM source IDs before rendering views.
-        if maintenance_allowed and not migration_failed:
-            self._run_standalone_source_migration()
 
-        # Rebuild cached views once after the ROM URL format upgrade.
-        # This runs after managed-launcher collection restoration.
-        if maintenance_allowed and not migration_failed:
-            self._run_rom_url_view_migration()
-
-        # Inherit missing collection launchers from associated sources once.
-        # Existing collection launchers and ROM overrides are preserved.
-        if maintenance_allowed and not migration_failed:
-            self._run_collection_launcher_inheritance_migration()
 
 
 
@@ -1276,7 +1324,7 @@ class AppService(object):
 
 
 
-    def _do_version_upgrade(self, uow: UnitOfWork, db_version: LooseVersion):
+    def _do_version_upgrade(self, uow: UnitOfWork, db_version: LooseVersion, before_change=None):
 
 
 
@@ -1356,6 +1404,9 @@ class AppService(object):
 
 
 
+        if before_change is not None:
+            before_change("database_version_upgrade")
+
         uow.migrate_database(new_migration_files_to_execute, version_to_store)
 
 
@@ -1364,7 +1415,7 @@ class AppService(object):
 
 
 
-    def _run_standalone_source_migration(self):
+    def _run_standalone_source_migration(self, before_change=None):
         """Normalize legacy standalone ROMs using an atomic DB migration."""
         marker = 'standalone_source_null_v1'
 
@@ -1396,6 +1447,9 @@ class AppService(object):
                 logger.info(
                     'STANDALONE_SOURCE_MIGRATION: Starting one-time migration.'
                 )
+
+                if before_change is not None:
+                    before_change("standalone_source_migration")
 
                 before = {
                     tuple(row.values())
@@ -1472,6 +1526,79 @@ class AppService(object):
                 'STANDALONE_SOURCE_MIGRATION: Failed; '
                 'will retry on next startup.'
             )
+            if before_change is not None:
+                raise
+
+    def _synchronize_startup_views(self, view_sync):
+        """Complete pending cache upgrades using verified rendering."""
+        from resources.lib.startup_view_sync import ViewSyncInterrupted
+        from resources.lib.commands.view_rendering_commands import (
+            cmd_render_views_data,
+            cmd_render_virtual_views
+        )
+
+        setting_id = 'rom_url_view_migration_version'
+
+        try:
+            completed_version = int(
+                settings.getSetting(setting_id) or '0'
+            )
+        except (TypeError, ValueError):
+            completed_version = 0
+
+        if completed_version < 1:
+            view_sync.require("rom_url_view_migration")
+
+        def render():
+            logger.info(
+                "VIEW_SYNC: Starting required rebuild; reasons=%s",
+                view_sync.reasons()
+            )
+
+            cmd_render_views_data({
+                'force': True,
+                'strict': True,
+            })
+
+            if self.monitor.abortRequested():
+                raise ViewSyncInterrupted(
+                    "Shutdown after regular view rendering"
+                )
+
+            cmd_render_virtual_views({
+                'strict': True,
+            })
+
+            if self.monitor.abortRequested():
+                raise ViewSyncInterrupted(
+                    "Shutdown after virtual view rendering"
+                )
+
+            if completed_version < 1:
+                settings.setSetting(setting_id, '1')
+
+                if settings.getSetting(setting_id) != '1':
+                    raise RuntimeError(
+                        "ROM URL migration setting was not persisted"
+                    )
+
+            return True
+
+        rebuilt = view_sync.rebuild_if_required(
+            render,
+            self.monitor.abortRequested
+        )
+
+        if rebuilt:
+            logger.info(
+                "VIEW_SYNC: Required rebuild completed successfully."
+            )
+        else:
+            logger.debug(
+                "VIEW_SYNC: No required startup rebuild."
+            )
+
+        return rebuilt
 
     def _run_rom_url_view_migration(self):
         """Rebuild generated views once after the ROM URL format upgrade."""
@@ -1541,7 +1668,7 @@ class AppService(object):
                 'will retry on next startup.'
             )
 
-    def _run_collection_launcher_inheritance_migration(self):
+    def _run_collection_launcher_inheritance_migration(self, before_change=None):
         """Populate missing collection launchers from associated sources once."""
         migration_version = 1
         setting_id = 'collection_launcher_inheritance_migration_version'
@@ -1582,6 +1709,9 @@ class AppService(object):
             with uow:
                 repository = ROMCollectionRepository(uow)
                 launcher_repository = LaunchersRepository(uow)
+
+                if before_change is not None:
+                    before_change("collection_launcher_migration")
 
                 # Load IDs separately. find_all_romcollections() does not
                 # populate launcher associations.
@@ -1711,6 +1841,8 @@ class AppService(object):
                 'COLLECTION_LAUNCHER_MIGRATION: Failed; '
                 'will retry on next startup.'
             )
+            if before_change is not None:
+                raise
     def _perform_scans(self):
 
 

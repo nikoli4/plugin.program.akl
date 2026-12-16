@@ -382,30 +382,38 @@ INSERT_ROM = """
 
 SELECT_MY_FAVOURITES = "SELECT * FROM vw_roms WHERE is_favourite = 1"
 
-# ROMs preserved after source deletion without a valid collection
-SELECT_UNASSIGNED_ROMS = "SELECT r.* FROM vw_roms AS r WHERE \n    r.scanned_by_id IS NULL\n    AND EXISTS (\n        SELECT 1\n        FROM scanned_roms_data AS detached\n        WHERE detached.rom_id = r.id\n          AND detached.data_key = 'source_detached'\n          AND detached.data_value = '1'\n    )\n    AND NOT EXISTS (\n        SELECT 1\n        FROM roms_in_romcollection AS membership\n        INNER JOIN romcollections AS collection\n            ON collection.id = membership.romcollection_id\n        WHERE membership.rom_id = r.id\n    )\n ORDER BY r.m_name"
+# ROMs without membership in an existing ROM collection.
+_UNASSIGNED_ROM_PREDICATE = """
+    NOT EXISTS (
+        SELECT 1
+        FROM roms_in_romcollection AS membership
+        INNER JOIN romcollections AS collection
+            ON collection.id = membership.romcollection_id
+        WHERE membership.rom_id = r.id
+    )
+"""
+
+SELECT_UNASSIGNED_ROMS = """
+    SELECT r.*
+    FROM vw_roms AS r
+    WHERE
+""" + _UNASSIGNED_ROM_PREDICATE + """
+    ORDER BY r.m_name
+"""
+
 SELECT_UNASSIGNED_ROM_ASSETPATHS = """
     SELECT rap.*
     FROM vw_rom_asset_paths AS rap
     INNER JOIN roms AS r ON r.id = rap.rom_id
-    WHERE r.scanned_by_id IS NULL
-      AND EXISTS (
-          SELECT 1
-          FROM scanned_roms_data AS detached
-          WHERE detached.rom_id = r.id
-            AND detached.data_key = 'source_detached'
-            AND detached.data_value = '1'
-      )
-      AND NOT EXISTS (
-          SELECT 1
-          FROM roms_in_romcollection AS membership
-          INNER JOIN romcollections AS collection
-              ON collection.id = membership.romcollection_id
-          WHERE membership.rom_id = r.id
-      )
-"""
+    WHERE
+""" + _UNASSIGNED_ROM_PREDICATE
 
-SELECT_UNASSIGNED_ROM_ASSETS = "SELECT ra.* FROM vw_rom_assets AS ra INNER JOIN roms AS r ON r.id = ra.rom_id WHERE \n    r.scanned_by_id IS NULL\n    AND EXISTS (\n        SELECT 1\n        FROM scanned_roms_data AS detached\n        WHERE detached.rom_id = r.id\n          AND detached.data_key = 'source_detached'\n          AND detached.data_value = '1'\n    )\n    AND NOT EXISTS (\n        SELECT 1\n        FROM roms_in_romcollection AS membership\n        INNER JOIN romcollections AS collection\n            ON collection.id = membership.romcollection_id\n        WHERE membership.rom_id = r.id\n    )\n"
+SELECT_UNASSIGNED_ROM_ASSETS = """
+    SELECT ra.*
+    FROM vw_rom_assets AS ra
+    INNER JOIN roms AS r ON r.id = ra.rom_id
+    WHERE
+""" + _UNASSIGNED_ROM_PREDICATE
 
 SELECT_RECENTLY_PLAYED_ROMS = """
     SELECT * FROM vw_roms

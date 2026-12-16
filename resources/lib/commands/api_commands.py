@@ -423,6 +423,7 @@ def cmd_store_scanned_roms(args) -> bool:
                 'RENDER_VCATEGORY_VIEW',
                 {'vcategory_id': constants.VCATEGORY_TITLE_ID}
             )
+            AppMediator.async_cmd('RENDER_UNASSIGNED_ROMS_VIEW')
 
             # --- Update ROM Collection continuation ---
             update_collection_id = kodi.get_windowprop(
@@ -776,6 +777,7 @@ def cmd_remove_roms(args) -> bool:
     AppMediator.async_cmd('RENDER_VCATEGORY_VIEWS')
     for romcollection in romcollections:
         AppMediator.async_cmd('RENDER_ROMCOLLECTION_VIEW', {'romcollection_id': romcollection.get_id()})
+    AppMediator.async_cmd('RENDER_UNASSIGNED_ROMS_VIEW')
     AppMediator.async_cmd('EDIT_SOURCE', {'source_id': source_id})
     return True
 

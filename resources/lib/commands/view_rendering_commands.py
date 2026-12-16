@@ -54,6 +54,8 @@ RENDER_VIRTUAL_VIEWS = 'RENDER_VIRTUAL_VIEWS'
 def cmd_render_views_data(args):
     kodi.notify(kodi.translate(40968))
     force = args['force'] if 'force' in args else False
+    if args.get('strict', False):
+        force = True
     changed_since_date = args['changed_since_date'] if 'changed_since_date' in args else None
     if changed_since_date is None:
         changed_since_date = datetime.combine(datetime.today() - timedelta(days=7), datetime.min.time())
@@ -63,12 +65,12 @@ def cmd_render_views_data(args):
         categories_repository = CategoryRepository(uow)
         romcollections_repository = ROMCollectionRepository(uow)
         roms_repository = ROMsRepository(uow)
-        views_repository = ViewRepository(globals.g_PATHS)
+        views_repository = ViewRepository(globals.g_PATHS, verify_writes=args.get('strict', False))
         sources_repository = SourcesRepository(uow)
                 
         _render_root_view(categories_repository, romcollections_repository, roms_repository,
                           sources_repository, views_repository, render_sub_views=True, force_rendering=force,
-                          changed_since_date=changed_since_date)
+                          changed_since_date=changed_since_date, strict=args.get('strict', False))
     
         # backwards compatibility
         views_repository.cleanup_obsolete_views()
@@ -129,7 +131,7 @@ def cmd_render_virtual_views(args):
         categories_repository = CategoryRepository(uow)
         romcollections_repository = ROMCollectionRepository(uow)
         roms_repository = ROMsRepository(uow)
-        views_repository = ViewRepository(globals.g_PATHS)
+        views_repository = ViewRepository(globals.g_PATHS, verify_writes=args.get('strict', False))
         
         # cleanup first
         views_repository.cleanup_all_virtual_category_views()
@@ -137,12 +139,12 @@ def cmd_render_virtual_views(args):
         root_vcategory = VirtualCategoryFactory.create(constants.VCATEGORY_ROOT_ID)
         logger.debug('Processing root virtual category')
         _render_category_view(root_vcategory, categories_repository, romcollections_repository,
-                              roms_repository, views_repository, True, force_rendering=True)
+                              roms_repository, views_repository, True, force_rendering=True, strict=args.get('strict', False))
 
         for vcollection_id in AKL_REVIVAL_VCOLLECTIONS:
             vcollection = VirtualCollectionFactory.create(vcollection_id)
             logger.debug(f'Processing virtual collection "{vcollection.get_name()}"')
-            collection_view_data = _render_romcollection_view(vcollection, roms_repository)
+            collection_view_data = _render_romcollection_view(vcollection, roms_repository, strict=args.get('strict', False))
             views_repository.store_view(vcollection.get_id(), vcollection.get_type(), collection_view_data)
         
         for vcategory_id in constants.VCATEGORIES:
@@ -150,7 +152,11 @@ def cmd_render_virtual_views(args):
                         
             if do_notification:
                 kodi.notify(kodi.translate(40970).format(vcategory.get_name()))
-            _render_category_view(vcategory, categories_repository, romcollections_repository, roms_repository, views_repository)
+            _render_category_view(
+                vcategory, categories_repository, romcollections_repository,
+                roms_repository, views_repository,
+                force_rendering=args.get('strict', False),
+                strict=args.get('strict', False))
    
     if do_notification:
         kodi.notify(kodi.translate(40965))
@@ -862,7 +868,7 @@ def cmd_render_virtual_collection(vcategory_id: str, collection_value: str) -> d
 def _render_root_view(categories_repository: CategoryRepository, romcollections_repository: ROMCollectionRepository,
                       roms_repository: ROMsRepository, sources_repository: SourcesRepository,
                       views_repository: ViewRepository, render_sub_views=False, force_rendering=False,
-                      changed_since_date: datetime = None):
+                      changed_since_date: datetime = None, strict=False):
     
     root_categories = categories_repository.find_root_categories()
     root_romcollections = romcollections_repository.find_root_romcollections()
@@ -885,7 +891,7 @@ def _render_root_view(categories_repository: CategoryRepository, romcollections_
         if render_sub_views:
             _render_category_view(root_category, categories_repository, romcollections_repository,
                                   roms_repository, views_repository, render_sub_views, force_rendering,
-                                  changed_since_date)
+                                  changed_since_date, strict=strict)
     end = time.time()
     logger.debug(f"Rendered all categories in {end - start}ms")
     
@@ -896,20 +902,20 @@ def _render_root_view(categories_repository: CategoryRepository, romcollections_
         if rendered_item:
             root_items.append(rendered_item)
         if render_sub_views:
-            collection_view_data = _render_romcollection_view(root_romcollection, roms_repository)
+            collection_view_data = _render_romcollection_view(root_romcollection, roms_repository, strict=strict)
             views_repository.store_view(root_romcollection.get_id(), root_romcollection.get_type(), collection_view_data)
     end = time.time()
     logger.debug(f"Rendered all romcollections in {end - start}ms")
     
     if render_sub_views:
         logger.debug('Processing sources')
-        sources_view_data = _render_sources_view(sources, roms_repository)
+        sources_view_data = _render_sources_view(sources, roms_repository, strict=strict)
         views_repository.store_sources_view(sources_view_data)
         
         start = time.time()
         for source in sources:
             logger.debug(f'Processing source "{source.get_name()}"')
-            source_view_data = _render_source_view(source, roms_repository)
+            source_view_data = _render_source_view(source, roms_repository, strict=strict)
             views_repository.store_view(source.get_id(), source.get_type(), source_view_data)
         end = time.time()
         logger.debug(f"Rendered sources in {end - start}ms")
@@ -918,6 +924,8 @@ def _render_root_view(categories_repository: CategoryRepository, romcollections_
         try:
             root_items.append(render_rom_listitem(rom))
         except Exception:
+            if strict:
+                raise
             logger.exception(f"Exception while rendering list item ROM '{rom.get_name()}'")
 
     root_vcategory = VirtualCategoryFactory.create(constants.VCATEGORY_ROOT_ID)
@@ -929,7 +937,7 @@ def _render_root_view(categories_repository: CategoryRepository, romcollections_
     if render_sub_views:
         _render_category_view(root_vcategory, categories_repository, romcollections_repository,
                               roms_repository, views_repository, render_sub_views, force_rendering=force_rendering,
-                              changed_since_date=changed_since_date)
+                              changed_since_date=changed_since_date, strict=strict)
     end = time.time()
     logger.debug(f"Rendered virtual categories in {end - start}ms")
     
@@ -940,7 +948,7 @@ def _render_root_view(categories_repository: CategoryRepository, romcollections_
         rendered_item = _render_romcollection_listitem(vcollection)
         if rendered_item:
             root_items.append(rendered_item)
-        collection_view_data = _render_romcollection_view(vcollection, roms_repository)
+        collection_view_data = _render_romcollection_view(vcollection, roms_repository, strict=strict)
         views_repository.store_view(vcollection.get_id(), vcollection.get_type(), collection_view_data)
     end = time.time()
     logger.debug(f"Rendered virtual collections in {end - start}ms")
@@ -953,7 +961,7 @@ def _render_root_view(categories_repository: CategoryRepository, romcollections_
 def _render_category_view(category_obj: Category, categories_repository: CategoryRepository,
                           romcollections_repository: ROMCollectionRepository, roms_repository: ROMsRepository,
                           views_repository: ViewRepository, render_sub_views=False, force_rendering=False,
-                          changed_since_date: datetime = None):
+                          changed_since_date: datetime = None, strict=False):
     if changed_since_date is None:
         changed_since_date = datetime.combine(datetime.today() - timedelta(days=7), datetime.min.time())
                                                        
@@ -978,7 +986,10 @@ def _render_category_view(category_obj: Category, categories_repository: Categor
             view_items.append(rendered_item)
         if render_sub_views:
             _render_category_view(sub_category, categories_repository, romcollections_repository, roms_repository,
-                                  views_repository, render_sub_views)
+                                  views_repository, render_sub_views,
+                                  force_rendering=force_rendering if strict else False,
+                                  changed_since_date=changed_since_date if strict else None,
+                                  strict=strict)
     
     for romcollection in romcollections:
         logger.debug(f"Processing romcollection '{romcollection.get_name()}'")
@@ -991,10 +1002,12 @@ def _render_category_view(category_obj: Category, categories_repository: Categor
             if rendered_item:
                 view_items.append(rendered_item)
         except Exception:
+            if strict:
+                raise
             logger.exception(f"Exception while rendering list item ROM Collection '{romcollection.get_name()}'")
             kodi.notify_error(kodi.translate(40976).format(romcollection.get_name()))
         if render_sub_views and not category_obj.get_type() == constants.OBJ_CATEGORY_VIRTUAL:
-            collection_view_data = _render_romcollection_view(romcollection, roms_repository)
+            collection_view_data = _render_romcollection_view(romcollection, roms_repository, strict=strict)
             views_repository.store_view(romcollection.get_id(), romcollection.get_type(), collection_view_data)
 
     if not force_rendering and category_obj.get_last_change_timestamp() < changed_since_date:
@@ -1006,6 +1019,8 @@ def _render_category_view(category_obj: Category, categories_repository: Categor
         try:
             view_items.append(render_rom_listitem(rom))
         except Exception:
+            if strict:
+                raise
             logger.exception(f"Exception while rendering list item ROM '{rom.get_name()}'")
                   
     logger.debug(f'Storing {len(view_items)} items for category "{category_obj.get_name()}" view.')
@@ -1015,7 +1030,7 @@ def _render_category_view(category_obj: Category, categories_repository: Categor
     logger.debug(f"Processed category {category_obj.get_name()} in {end - start}ms")
 
 
-def _render_romcollection_view(romcollection_obj: ROMCollection, roms_repository: ROMsRepository) -> dict:
+def _render_romcollection_view(romcollection_obj: ROMCollection, roms_repository: ROMsRepository, strict=False) -> dict:
     start = time.time()
     roms = roms_repository.find_roms_by_romcollection(romcollection_obj)
     view_data = {
@@ -1039,6 +1054,8 @@ def _render_romcollection_view(romcollection_obj: ROMCollection, roms_repository
                 romcollection_obj.get_id()
             ))
         except Exception:
+            if strict:
+                raise
             logger.exception(f'Exception while rendering list item ROM "{rom.get_name()}"')
         
     logger.debug(f'Found {len(view_items)} items for romcollection "{romcollection_obj.get_name()}" view.')
@@ -1049,7 +1066,7 @@ def _render_romcollection_view(romcollection_obj: ROMCollection, roms_repository
     return view_data
 
 
-def _render_sources_view(sources: typing.List[Source], roms_repository: ROMsRepository) -> dict:
+def _render_sources_view(sources: typing.List[Source], roms_repository: ROMsRepository, strict=False) -> dict:
     standalone_roms = roms_repository.find_standalone_roms()
     view_data = {
         'id': '',
@@ -1088,6 +1105,8 @@ def _render_sources_view(sources: typing.List[Source], roms_repository: ROMsRepo
         try:
             view_items.append(render_rom_listitem(rom))
         except Exception:
+            if strict:
+                raise
             logger.exception(f"Exception while rendering list item ROM '{rom.get_name()}'")
     
     logger.debug(f'Storing {len(view_items)} items for Sources view.')
@@ -1095,7 +1114,7 @@ def _render_sources_view(sources: typing.List[Source], roms_repository: ROMsRepo
     return view_data
          
 
-def _render_source_view(source: Source, roms_repository: ROMsRepository) -> dict:
+def _render_source_view(source: Source, roms_repository: ROMsRepository, strict=False) -> dict:
     roms = roms_repository.find_roms_by_source(source)
     view_data = {
         'id': source.get_id(),
@@ -1111,6 +1130,8 @@ def _render_source_view(source: Source, roms_repository: ROMsRepository) -> dict
         try:
             view_items.append(render_rom_listitem(rom))
         except Exception:
+            if strict:
+                raise
             logger.exception(f'Exception while rendering list item ROM "{rom.get_name()}"')
         
     logger.debug(f'Found {len(view_items)} items for source "{source.get_name()}" view.')
@@ -1121,15 +1142,48 @@ def _render_source_view(source: Source, roms_repository: ROMsRepository) -> dict
 # -------------------------------------------------------------------------------------------------
 # Rendering of list items per view
 # -------------------------------------------------------------------------------------------------
+def _get_trailer_display_path(path):
+    """Suppress known-invalid local trailers without changing stored assets."""
+    if not path:
+        return path
+    # Leave Kodi VFS, URLs, UNC paths and relative paths to Kodi.
+    if '://' in path or path.startswith(('\\', '//')) or not os.path.isabs(path):
+        return path
+    try:
+        info = os.stat(path)
+        if not os.path.isfile(path) or info.st_size == 0:
+            return ''
+        if info.st_size == 7:
+            with open(path, 'rb') as stream:
+                if stream.read(8) == b'NOMEDIA':
+                    return ''
+    except (FileNotFoundError, NotADirectoryError):
+        return ''
+    except OSError:
+        # Access failures are not proof of invalid media.
+        return path
+    return path
+
+
 def _render_category_listitem(category_obj: Category) -> dict:
-    # --- Do not render row if category finished ---
-    if category_obj.is_finished() and \
-            (category_obj.get_type() in constants.OBJ_VIRTUAL_TYPES or settings.getSettingAsBool('display_hide_finished')):
+    # Root virtual visibility is applied at display time, not cache generation.
+    is_optional_root = (
+        category_obj.get_type() == constants.OBJ_CATEGORY_VIRTUAL
+        and category_obj.get_id() == 'vcategories'
+    )
+    is_finished = category_obj.is_finished() and not is_optional_root
+
+    if is_finished and (
+        category_obj.get_type() in constants.OBJ_VIRTUAL_TYPES
+        or settings.getSettingAsBool('display_hide_finished')
+    ):
         return None
 
     category_name = category_obj.get_name()
-    ICON_OVERLAY = 5 if category_obj.is_finished() else 4
+    ICON_OVERLAY = 5 if is_finished else 4
     assets = category_obj.get_view_assets()
+    if 'trailer' in assets:
+        assets['trailer'] = _get_trailer_display_path(assets['trailer'])
 
     url_prefix = 'category'
     if category_obj.get_type() == constants.OBJ_CATEGORY_VIRTUAL:
@@ -1148,7 +1202,7 @@ def _render_category_listitem(category_obj: Category) -> dict:
             'studio': category_obj.get_developer(),
             'rating': category_obj.get_rating(),
             'plot': category_obj.get_plot(),
-            'trailer': category_obj.get_trailer(),
+            'trailer': _get_trailer_display_path(category_obj.get_trailer()),
             'overlay': ICON_OVERLAY
         },
         'art': assets,
@@ -1249,15 +1303,27 @@ def _get_art_display_path(object_type, object_id, asset_id, asset_path):
 
 def _render_romcollection_listitem(
         romcollection_obj: ROMCollection) -> dict:
-    # --- Do not render row if romcollection finished ---
-    if romcollection_obj.is_finished() and \
-            (romcollection_obj.get_type() in constants.OBJ_VIRTUAL_TYPES or \
-             settings.getSettingAsBool('display_hide_finished')):
+    # Root virtual visibility is applied at display time, not cache generation.
+    is_optional_root = (
+        romcollection_obj.get_type() == constants.OBJ_COLLECTION_VIRTUAL
+        and romcollection_obj.get_id() in (
+            'favourites', 'recently_played', 'most_played'
+        )
+        and romcollection_obj.get_parent_id() is None
+    )
+    is_finished = romcollection_obj.is_finished() and not is_optional_root
+
+    if is_finished and (
+        romcollection_obj.get_type() in constants.OBJ_VIRTUAL_TYPES
+        or settings.getSettingAsBool('display_hide_finished')
+    ):
         return None
 
     romcollection_name = romcollection_obj.get_name()
-    ICON_OVERLAY = 5 if romcollection_obj.is_finished() else 4
+    ICON_OVERLAY = 5 if is_finished else 4
     assets = romcollection_obj.get_view_assets()
+    if 'trailer' in assets:
+        assets['trailer'] = _get_trailer_display_path(assets['trailer'])
 
     # Use versioned display copies for local artwork so Kodi does not reuse
     # an already-decoded image after the source artwork has been replaced.
@@ -1291,7 +1357,7 @@ def _render_romcollection_listitem(
             'studio': romcollection_obj.get_developer(),
             'rating': romcollection_obj.get_rating(),
             'plot': romcollection_obj.get_plot(),
-            'trailer': romcollection_obj.get_trailer(),
+            'trailer': _get_trailer_display_path(romcollection_obj.get_trailer()),
             'overlay': ICON_OVERLAY
         },
         'art': assets,
@@ -1320,6 +1386,8 @@ def render_rom_listitem(rom_obj: ROM, controller_path='', romcollection_id=None)
 
     ICON_OVERLAY = 5 if rom_obj.is_finished() else 4
     assets = rom_obj.get_view_assets()
+    if 'trailer' in assets:
+        assets['trailer'] = _get_trailer_display_path(assets['trailer'])
 
     # Use versioned display copies for local artwork so Kodi does not reuse
     # an already-decoded image after the source artwork has been replaced.
@@ -1424,7 +1492,7 @@ def render_rom_listitem(rom_obj: ROM, controller_path='', romcollection_id=None)
             'studio': rom_obj.get_developer(),
             'rating': rom_obj.get_rating(),
             'plot': rom_obj.get_plot(),
-            'trailer': rom_obj.get_trailer(),
+            'trailer': _get_trailer_display_path(rom_obj.get_trailer()),
             # Expose AKL's launch timestamp through Kodi's standard video info field
             # so skin widgets can sort Recently Played ROMs by lastplayed.
             'lastplayed': lastplayed_value,

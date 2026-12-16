@@ -35,8 +35,9 @@ from resources.lib.domain import Source, ROMLauncherAddon, AklAddon
 #
 class ViewRepository(object):
 
-    def __init__(self, paths: globals.AKL_Paths):
+    def __init__(self, paths: globals.AKL_Paths, verify_writes=False):
         self.paths = paths
+        self.verify_writes = verify_writes
         self.logger = logging.getLogger(__name__)
 
     def find_root_items(self):
@@ -98,12 +99,12 @@ class ViewRepository(object):
     def store_root_view(self, view_data):
         repository_file = self.paths.ROOT_PATH
         self.logger.debug(f'store_root_view(): Storing data in file {repository_file.getPath()}')
-        repository_file.writeJson(view_data)
+        self._write_view(repository_file, view_data)
 
     def store_sources_view(self, view_data):
         repository_file = self.paths.SOURCES_VIEW_PATH
         self.logger.debug(f'store_sources_view(): Storing data in file {repository_file.getPath()}')
-        repository_file.writeJson(view_data)
+        self._write_view(repository_file, view_data)
 
     def store_view(self, view_id: str, object_type: int, view_data):        
         repository_file = self._assemble_view_file_name(view_id, object_type)
@@ -111,10 +112,40 @@ class ViewRepository(object):
             if repository_file.exists():
                 self.logger.debug(f'store_view(): No data for file {repository_file.getPath()}. Removing file')
                 repository_file.unlink()
+            if self.verify_writes and repository_file.exists():
+                raise RuntimeError(
+                    'View removal verification failed: {}'.format(
+                        repository_file.getPath()
+                    )
+                )
             return
 
         self.logger.debug(f'store_view(): Storing data in file {repository_file.getPath()}')
+        self._write_view(repository_file, view_data)
+
+    def _write_view(self, repository_file, view_data):
         repository_file.writeJson(view_data)
+
+        if not self.verify_writes:
+            return
+
+        # Compare the JSON representation rather than Python-only
+        # container types, such as tuples.
+        expected = json.loads(json.dumps(view_data))
+
+        if not repository_file.exists():
+            raise RuntimeError(
+                'Stored view missing: {}'.format(
+                    repository_file.getPath()
+                )
+            )
+
+        if repository_file.readJson() != expected:
+            raise RuntimeError(
+                'Stored view verification failed: {}'.format(
+                    repository_file.getPath()
+                )
+            )
 
     def cleanup_views(self, view_ids_to_keep: typing.List[str]):
         view_files = self.paths.VIEWS_DIR.scanFilesInPath('*.json')
@@ -123,24 +154,48 @@ class ViewRepository(object):
             if view_id not in view_ids_to_keep:
                 self.logger.info(f'Removing file for view "{view_id}"')
                 view_file.unlink()
+                if self.verify_writes and view_file.exists():
+                    raise RuntimeError(
+                        'View cleanup verification failed: {}'.format(
+                            view_file.getPath()
+                        )
+                    )
 
     def cleanup_obsolete_views(self):
         view_files = self.paths.VIEWS_DIR.scanFilesInPath('view*.json')
         for view_file in view_files:
             self.logger.info(f'Removing file: "{view_file}"')
             view_file.unlink()
+            if self.verify_writes and view_file.exists():
+                raise RuntimeError(
+                    'View cleanup verification failed: {}'.format(
+                        view_file.getPath()
+                    )
+                )
 
     def cleanup_virtual_category_views(self, view_id):
         view_files = self.paths.GENERATED_VIEWS_DIR.scanFilesInPath(f'category_{view_id}_*.json')
         self.logger.info(f'Removing {len(view_files)} files for virtual category "{view_id}"')
         for view_file in view_files:
             view_file.unlink()
+            if self.verify_writes and view_file.exists():
+                raise RuntimeError(
+                    'View cleanup verification failed: {}'.format(
+                        view_file.getPath()
+                    )
+                )
  
     def cleanup_all_virtual_category_views(self):
         view_files = self.paths.GENERATED_VIEWS_DIR.scanFilesInPath('category_*.json')
         self.logger.info(f'Removing {len(view_files)} files for all virtual categories')
         for view_file in view_files:
             view_file.unlink()
+            if self.verify_writes and view_file.exists():
+                raise RuntimeError(
+                    'View cleanup verification failed: {}'.format(
+                        view_file.getPath()
+                    )
+                )
             
     def _assemble_view_file_name(self, view_id, obj_type):
         

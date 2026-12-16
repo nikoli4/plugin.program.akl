@@ -329,7 +329,7 @@ def _detach_rom(connection, rowid, changes):
     changes["detached_roms"] += 1
 
 
-def repair_database_integrity(database_path):
+def repair_database_integrity(database_path, before_change=None):
     """Repair supported historical relationships transactionally.
 
     An affected database is backed up before modification.
@@ -405,6 +405,9 @@ def repair_database_integrity(database_path):
         # The write reservation prevents concurrent database
         # writers while the separate read connection backs up
         # the original committed database.
+        if before_change is not None:
+            before_change("integrity_repair")
+
         backup = _create_backup(database)
 
         protected_tables = (

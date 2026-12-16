@@ -34,7 +34,7 @@ class ReviewDialog(xbmcgui.WindowXMLDialog):
             self.getControl(TEXT_CONTROL).setText(self.review_text)
             if self.informational:
                 self.getControl(CANCEL_CONTROL).setLabel(
-                    "Close"
+                    self.cancel_label
                 )
             else:
                 self.getControl(CONTINUE_CONTROL).setLabel(
@@ -154,8 +154,8 @@ def confirm_review(
         )
         return False
 
-def show_information_review(title, text):
-    """Display a scrollable report with one Close button."""
+def show_information_review(title, text, button_label="Close"):
+    """Display a scrollable report with one dismissal button."""
     import xbmc
 
     dialog = None
@@ -174,7 +174,7 @@ def show_information_review(title, text):
         dialog.review_title = str(title)
         dialog.review_text = str(text)
         dialog.informational = True
-        dialog.cancel_label = "Close"
+        dialog.cancel_label = str(button_label)
         dialog.confirmed = False
 
         dialog.doModal()

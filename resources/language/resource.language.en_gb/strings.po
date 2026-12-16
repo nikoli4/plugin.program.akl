@@ -2036,7 +2036,7 @@ msgid "Scan for new ROMs"
 msgstr ""
 
 msgctxt "#42047"
-msgid "Remove dead/missing ROMs"
+msgid "Remove Dead / Invalid ROMs"
 msgstr ""
 
 msgctxt "#42048"
@@ -2922,7 +2922,7 @@ msgid "Scan / Update ROM Libraries"
 msgstr ""
 
 msgctxt "#44178"
-msgid "Remove Dead ROMs"
+msgid "Remove Dead / Invalid ROMs"
 msgstr ""
 
 msgctxt "#44179"

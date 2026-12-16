@@ -4,7 +4,10 @@
 - Added a centralized Bulk Tools menu for library-wide maintenance operations.
 - Added bulk ROM metadata and artwork scraping with configurable field and artwork selection.
 - Added bulk system scraping and ROM scanning operations.
-- Added bulk removal of missing ROM records with explicit user review.
+- Added Remove Dead / Invalid ROMs with selectable missing-ROM and invalid-ROM scan modes, including bulk library maintenance.
+- Added conservative recognition of incorrectly imported PlayStation 3 supplemental content, including eligible detached records.
+- Added explicit removal review, verified database backups and revalidation before removing approved ROM records.
+- Preserved physical game files and artwork files during ROM record removal.
 - Added local NFO and artwork discovery through the bulk scraping framework.
 - Added detached ROM reconnection tools to help recover games whose original scanning sources are no longer available.
 - Added Nintendo Switch 2 platform support through the updated AKL Library Module.
@@ -18,6 +21,9 @@
 - Added persistent scraper operation recovery, storage receipts and recovery journals.
 - Improved protection of existing game records and unrelated library data during scraper updates.
 - Improved handling of interrupted, failed and cancelled operations.
+- Added persistent startup view synchronization tracking so database repairs and migrations trigger the required view rebuilds.
+- Added strict view generation and write verification before marking startup synchronization complete.
+- Added retry handling for incomplete startup view synchronization without unnecessary rebuilds during healthy repeat startups.
 
 ### Artwork and library maintenance
 - Added artwork database and file auditing tools.
@@ -27,12 +33,18 @@
 - Improved artwork download validation, staging and publication.
 - Added transactional SMB artwork handling for supported standard scraping operations.
 - Improved metadata and artwork view refreshing following successful scraping.
+- Prevented known-invalid local trailer files, including NOMEDIA placeholders, from being presented as playable trailers without modifying stored assets.
 
 ### Scanning and interface improvements
 - Ordinary ROM scans now preserve missing game records until explicitly removed.
 - Failed or cancelled scans avoid submitting incomplete scan results.
 - Improved handling of AKL Favourites.
 - Improved handling of empty virtual collections and missing generated views.
+- Corrected Unassigned ROMs to include games that do not belong to an existing ROM collection, regardless of their scanning source.
+- Improved Unassigned ROMs refreshing after scanning, importing and removing ROM records.
+- Automatically hide the Unassigned ROMs entry when its generated view is valid and empty.
+- Improved optional virtual collection visibility handling.
+- Added explicit OK buttons to informational ROM maintenance results and improved removal confirmation dialogs.
 - Moved the NFO update option into the scraping settings section.
 - Improved scraper progress, cancellation and selection dialogs.
 

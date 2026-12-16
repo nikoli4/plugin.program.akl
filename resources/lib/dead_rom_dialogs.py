@@ -6,7 +6,10 @@ import logging
 from akl.utils import kodi
 
 from resources.lib import globals
-from resources.lib.review_dialog import confirm_review
+from resources.lib.review_dialog import (
+    confirm_review,
+    show_information_review,
+)
 from resources.lib.repositories import (
     UnitOfWork,
     ROMCollectionRepository,
@@ -16,7 +19,7 @@ from resources.lib.repositories import (
 
 logger = logging.getLogger(__name__)
 
-TITLE = "Remove Dead ROMs"
+TITLE = "Remove Dead / Invalid ROMs"
 
 
 def confirm_storage_available():
@@ -122,7 +125,7 @@ def select_removal_targets():
 
     if unassigned_ids:
         options[("unassigned", "all")] = (
-            f"[Unassigned] ROMs ({len(unassigned_ids)})"
+            f"[Unassigned] ROMs without a source ({len(unassigned_ids)})"
         )
 
     if not options:
@@ -184,7 +187,7 @@ def resolve_removal_targets(targets):
                 unassigned_ids = _find_unassigned_rom_ids()
 
                 target_names.append(
-                    f"[Unassigned] ROMs ({len(unassigned_ids)})"
+                    f"[Unassigned] ROMs without a source ({len(unassigned_ids)})"
                 )
 
                 for rom_id in unassigned_ids:
@@ -258,6 +261,54 @@ def _record_label(record):
     return f"{name} ({source})"
 
 
+def select_rom_scan_mode():
+    """Return explicit scan options, or None on cancellation."""
+
+    import xbmcgui
+
+    selected = xbmcgui.Dialog().multiselect(
+        "Remove Dead / Invalid ROMs",
+        [
+            "Missing ROMs",
+            "Invalid ROMs",
+        ],
+        preselect=[0],
+    )
+
+    if selected is None:
+        return None
+
+    if not isinstance(selected, list):
+        return None
+
+    if not selected:
+        return None
+
+    if any(
+        type(index) is not int
+        or index not in (0, 1)
+        for index in selected
+    ):
+        return None
+
+    if len(set(selected)) != len(selected):
+        return None
+
+    return {
+        "include_missing": 0 in selected,
+        "include_invalid": 1 in selected,
+    }
+
+
+def _approved_removal_records(inventory):
+    """Return only records eligible under the selected mode."""
+
+    return (
+        list(inventory["missing"])
+        + list(inventory.get("invalid", []))
+    )
+
+
 def format_removal_review(inventory, target_names):
     """Build a scrollable review of the complete inventory."""
 
@@ -317,7 +368,56 @@ def format_removal_review(inventory, target_names):
                     "   " + _display_text(record.get("file_path"))
                 )
 
-    if inventory["missing"]:
+    if "invalid" in inventory:
+        invalid_records = inventory["invalid"]
+
+        lines.extend([
+            "",
+            f"Invalid ROM entries: {len(invalid_records)}",
+        ])
+
+        if "missing_not_selected" in inventory:
+            lines.append(
+                "Missing ROMs excluded by scan mode: "
+                f"{len(inventory['missing_not_selected'])}"
+            )
+
+        if invalid_records:
+            lines.extend([
+                "",
+                "ELIGIBLE - INVALID ROM ENTRIES",
+                "",
+            ])
+
+            for record in invalid_records:
+                evidence = record["invalid_evidence"]
+
+                lines.append(
+                    " - " + _record_label(record)
+                )
+
+                lines.append(
+                    "   File: "
+                    + _display_text(record.get("file_path"))
+                )
+
+                lines.append(
+                    "   Reason: PS3 supplemental content, "
+                    "not a standalone playable game."
+                )
+
+                lines.append(
+                    "   Recognition: "
+                    + _display_text(evidence.get("reason"))
+                )
+
+            lines.extend([
+                "",
+                "Only the AKL database entries will be removed.",
+                "Existing supplemental game files will be preserved.",
+            ])
+
+    if _approved_removal_records(inventory):
         lines.extend([
             "",
             "IMPORTANT",
@@ -326,7 +426,12 @@ def format_removal_review(inventory, target_names):
             "the AKL library, not just the selected collections.",
             "",
             "A verified database backup will be created before "
-            "removal. Missing files will be checked again.",
+            + (
+                "removal. Missing files and invalid-ROM "
+                "recognition will be checked again."
+                if "invalid" in inventory
+                else "removal. Missing files will be checked again."
+            ),
             "",
             "Physical ROM files and artwork files will be preserved.",
         ])
@@ -355,21 +460,31 @@ def confirm_removal_inventory(inventory, target_names):
     """Return True only for an explicitly approved removal."""
 
     text = format_removal_review(inventory, target_names)
-    missing_count = len(inventory["missing"])
+    removal_count = len(_approved_removal_records(inventory))
 
-    if not missing_count:
-        confirm_review(
-            "Dead ROM Scan Results",
+    if not removal_count:
+        show_information_review(
+            (
+                "Dead / Invalid ROM Scan Results"
+                if "invalid" in inventory
+                else "Dead ROM Scan Results"
+            ),
             text,
-            continue_label="Done",
-            cancel_label="Close",
+            button_label="OK",
         )
         return False
 
     return confirm_review(
-        "Review Dead ROM Removal",
+        (
+            "Review Dead / Invalid ROM Removal"
+            if "invalid" in inventory
+            else "Review Dead ROM Removal"
+        ),
         text,
-        continue_label=f"Remove {missing_count} ROMs",
+        continue_label=(
+            f"Remove {removal_count} "
+            f"{'ROM' if removal_count == 1 else 'ROMs'}"
+        ),
         cancel_label="Cancel",
     )
 
@@ -415,11 +530,10 @@ def show_removal_outcome(outcome):
             "No ROM entries were removed.",
         ])
 
-    confirm_review(
-        "Dead ROM Removal Results",
+    show_information_review(
+        "Dead / Invalid ROM Removal Results",
         "\n".join(lines),
-        continue_label="Done",
-        cancel_label="Close",
+        button_label="OK",
     )
 
 
@@ -484,6 +598,11 @@ def _check_removal_allowed():
 
 def run_dead_rom_removal(targets=None):
     """Run the shared, explicitly confirmed removal workflow."""
+
+    scan_options = select_rom_scan_mode()
+    if scan_options is None:
+        return
+
 
     import sqlite3
     import xbmc
@@ -598,6 +717,7 @@ def run_dead_rom_removal(targets=None):
                 rom_ids,
                 xbmcvfs,
                 progress=report_progress,
+                **scan_options,
             )
 
         except DeadRomScanCancelled:
@@ -623,10 +743,11 @@ def run_dead_rom_removal(targets=None):
         logger.info(
             "DEAD_ROM_REMOVAL: Review inventory "
             "selected=%d present=%d missing=%d "
-            "unavailable=%d unsupported=%d not_found=%d",
+            "invalid=%d unavailable=%d unsupported=%d not_found=%d",
             inventory["selected_count"],
             len(inventory["present"]),
             len(inventory["missing"]),
+            len(inventory.get("invalid", [])),
             len(inventory["unavailable"]),
             len(inventory["unsupported"]),
             len(inventory["not_found"]),
@@ -648,7 +769,7 @@ def run_dead_rom_removal(targets=None):
             return
 
         kodi.notify(
-            "Backing up and verifying missing ROMs...",
+            "Backing up and verifying selected ROMs...",
             time=3000,
         )
 
@@ -658,7 +779,7 @@ def run_dead_rom_removal(targets=None):
             if not blocker:
                 outcome = execute_approved_removal(
                     database,
-                    inventory["missing"],
+                    _approved_removal_records(inventory),
                     xbmcvfs,
                 )
 
